@@ -172,11 +172,19 @@ async def lifespan(app: FastAPI):
     except Exception as _ce:
         log.warning(f"Could not clear profile cache: {_ce}")
 
-    # 🔐 Connect SmartAPI
-    smart = get_smart_api()
+    # 🔐 Connect SmartAPI — non-fatal: the site must stay up even if Angel One
+    # is unreachable/throttled at boot. _get_smart() retries lazily on later use.
+    smart = _get_smart(force=True)
+    if smart is None:
+        log.warning("⚠️ SmartAPI login failed at startup — continuing without a broker session; will retry on first use")
 
-    # 📊 Load instruments (uses global im so endpoints can call it too)
-    im.load()
+    # 📊 Load instruments (uses global im so endpoints can call it too) — non-fatal,
+    # same reasoning as SmartAPI above: a stale/missing cache + unreachable Angel One
+    # download must not take the whole site down.
+    try:
+        im.load()
+    except Exception as im_err:
+        log.warning(f"⚠️ Instrument master load failed: {im_err} — continuing with empty/stale instrument data")
 
     # 📅 Fetch previous trading day NIFTY OHLC for CPR calculation
     # Primary: yfinance (^NSEI) — reliable, no auth needed.

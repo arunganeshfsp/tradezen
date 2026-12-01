@@ -1,7 +1,20 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`  
-**Last updated:** 2026-05-23
+**Last updated:** 2026-12-01 (lifespan startup made non-fatal on Angel One failure)
+
+---
+
+## 2026-12-01 — Startup no longer hard-crashes when Angel One is unreachable
+
+**Why:** Production incident — Angel One's login endpoint (`apiconnect.angelbroking.com`) started silently dropping TCP connections (plain connect-timeout, no response at all) from the droplet's IP, most likely a WAF throttle/block triggered by PM2's crash-restart loop repeatedly retrying the same blocking login call every ~9s. Since `lifespan()` called `get_smart_api()` directly with no try/except, every failed login crashed the entire FastAPI app — taking down every tool page, not just the broker-dependent ones — and the restart loop kept re-triggering the same block.
+
+**What changed (`ai_engine/main.py`, `lifespan()`):**
+- `smart = get_smart_api()` → `smart = _get_smart(force=True)`. `_get_smart()` (already existed, used everywhere else in the codebase as `smart or _get_smart()`) catches the login exception internally and returns `None` instead of raising — `lifespan` now just logs a warning and continues with `smart = None`. Every other call site already tolerates `smart is None` by re-attempting `_get_smart()` on demand, so no downstream change was needed.
+- `im.load()` (downloads from `margincalculator.angelbroking.com` when the local cache file isn't from today — a second, separate Angel One dependency at boot) wrapped in try/except for the same reason.
+- The Angel One `getCandleData` OHLC fallback later in `lifespan` was already defensively wrapped per-attempt (`except Exception: continue`), so `smart is None` there just fails every attempt and falls through to the existing "CPR will show N/A" warning — no change needed.
+
+**Known caveat / open issue:** The whole app still depends on a single personal Angel One account for all live data/orders (see [[project_data_provider_migration]] in memory — paused plan to move to TrueData). This fix only prevents a broker-side outage/throttle from taking the *entire site* down; broker-dependent features (quotes, candidates, live orders) still degrade/fail during an outage — that's inherent to the single-account design, not something this fix addresses.
 
 ---
 
@@ -14,13 +27,14 @@ Handles all data ingestion: live WebSocket ticks from AngelOne SmartAPI, histori
 ## Credentials (`config/credentials.py`)
 
 ```python
-get_smart_api()  # Returns authenticated SmartConnect instance
+get_smart_api()  # Returns authenticated SmartConnect instance (raises on failure)
+_get_smart(force=False)  # main.py — safe wrapper: catches the exception, returns None instead of raising, re-auths every 8h (_SMART_TTL) or on demand
 ```
 
 - Reads `API_KEY`, `CLIENT_ID`, `PIN`, `TOTP_SECRET` from `ai_engine/.env`
 - Generates TOTP automatically via `pyotp`
-- Raises `ValueError` at import time if any env var is missing
-- Called in `main.py` lifespan startup — if `.env` is missing, the entire API server fails to start
+- Raises `ValueError` at import time if any env var is missing (this one still *is* fatal — no `.env` means no credentials to retry with, unlike a transient network failure)
+- `main.py` lifespan startup now calls `_get_smart()`, not `get_smart_api()` directly — see 2026-12-01 entry above. A missing `.env` still fails at import time regardless.
 
 ---
 
