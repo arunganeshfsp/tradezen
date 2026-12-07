@@ -365,39 +365,50 @@ async def lifespan(app: FastAPI):
     except Exception as _fe:
         log.warning(f"⚠️ Futures OI baseline fetch failed: {_fe}")
 
-    # 📈 Get NIFTY LTP
-    ltp_data = smart.ltpData("NSE", "NIFTY", SPOT_TOKEN)
-    ltp = ltp_data["data"]["ltp"]
+    # 📈 Get NIFTY LTP, build option chain, start the signal engine + websocket.
+    # All of this needs a live broker session — non-fatal, same reasoning as
+    # above: no session at boot must degrade the options/signal features,
+    # not take down the whole app. signal_engine/chain_map stay at their
+    # module-level defaults (None/[]) on failure; signal_loop already
+    # tolerates signal_engine being None.
+    try:
+        if smart is None:
+            raise RuntimeError("no SmartAPI session")
 
-    log.info(f"📊 NIFTY LTP: {ltp}")
+        ltp_data = smart.ltpData("NSE", "NIFTY", SPOT_TOKEN)
+        ltp = ltp_data["data"]["ltp"]
 
-    # 📊 Build option chain (ATM ± range)
-    chain = im.get_option_chain(ltp, range_size=5)
-    
-    chain_map = chain
-    # 🎯 Extract ATM tokens (for signal engine only)
-    ce_token, pe_token = im.get_atm_tokens(smart)
+        log.info(f"📊 NIFTY LTP: {ltp}")
 
-    log.info(f"🎯 ATM Tokens → CE: {ce_token} PE: {pe_token}")
+        # 📊 Build option chain (ATM ± range)
+        chain = im.get_option_chain(ltp, range_size=5)
 
-    # 📡 Build token list for WebSocket (FULL CHAIN)
-    tokens = []
-    for row in chain:
-        tokens.append(str(row["ce"]["token"]))
-        tokens.append(str(row["pe"]["token"]))
+        chain_map = chain
+        # 🎯 Extract ATM tokens (for signal engine only)
+        ce_token, pe_token = im.get_atm_tokens(smart)
 
-    log.info(f"📡 Subscribing {len(tokens)} tokens")
+        log.info(f"🎯 ATM Tokens → CE: {ce_token} PE: {pe_token}")
 
-    # 🧠 Initialize signal engine (ATM focused)
-    signal_engine = SignalEngine(ce_token, pe_token, market_state)
+        # 📡 Build token list for WebSocket (FULL CHAIN)
+        tokens = []
+        for row in chain:
+            tokens.append(str(row["ce"]["token"]))
+            tokens.append(str(row["pe"]["token"]))
 
-    # ──────────────────────────────────────────
-    # 📡 Start WebSocket (non-blocking thread)
-    # ──────────────────────────────────────────
-    def run_ws():
-        start_websocket(smart, tokens, market_state)
+        log.info(f"📡 Subscribing {len(tokens)} tokens")
 
-    threading.Thread(target=run_ws, daemon=True).start()
+        # 🧠 Initialize signal engine (ATM focused)
+        signal_engine = SignalEngine(ce_token, pe_token, market_state)
+
+        # ──────────────────────────────────────────
+        # 📡 Start WebSocket (non-blocking thread)
+        # ──────────────────────────────────────────
+        def run_ws():
+            start_websocket(smart, tokens, market_state)
+
+        threading.Thread(target=run_ws, daemon=True).start()
+    except Exception as boot_err:
+        log.warning(f"⚠️ Signal engine / websocket startup skipped (no broker session): {boot_err}")
 
     # ──────────────────────────────────────────
     # 🔁 Background signal loop
