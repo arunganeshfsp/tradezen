@@ -130,6 +130,14 @@ def _ensure_tables(conn: sqlite3.Connection):
             updated_at TEXT,
             PRIMARY KEY (user_id, date)
         );
+
+        CREATE TABLE IF NOT EXISTS zebu_oauth_token (
+            id            INTEGER PRIMARY KEY CHECK (id = 1),
+            access_token  TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            expires_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL
+        );
     """)
     conn.commit()
     _migrate_orb_user_scope(conn)
@@ -539,3 +547,24 @@ def stock_universe_clear(conn, source: str) -> int:
     cur = conn.execute("DELETE FROM stock_universe WHERE source=?", (source,))
     conn.commit()
     return cur.rowcount
+
+
+# ── Zebu OAuth token (single row — one shared broker session for the app) ─────
+
+def zebu_token_get(conn) -> dict | None:
+    row = conn.execute("SELECT access_token, refresh_token, expires_at FROM zebu_oauth_token WHERE id=1").fetchone()
+    return dict(row) if row else None
+
+
+def zebu_token_set(conn, access_token: str, refresh_token: str, expires_at: str) -> None:
+    conn.execute(
+        """INSERT INTO zebu_oauth_token (id, access_token, refresh_token, expires_at, updated_at)
+           VALUES (1, ?, ?, ?, datetime('now', 'localtime'))
+           ON CONFLICT(id) DO UPDATE SET
+               access_token=excluded.access_token,
+               refresh_token=excluded.refresh_token,
+               expires_at=excluded.expires_at,
+               updated_at=excluded.updated_at""",
+        (access_token, refresh_token, expires_at),
+    )
+    conn.commit()

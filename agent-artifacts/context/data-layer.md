@@ -1,7 +1,32 @@
 # Context: data-layer
 
-**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`  
-**Last updated:** 2026-12-01 (lifespan startup made non-fatal on Angel One failure)
+**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
+**Last updated:** 2026-12-07 (Zebu added as config-selectable primary provider, Angel One as its fallback)
+
+---
+
+## 2026-12-07 — Zebu added as a second MarketDataProvider (config-driven primary/fallback)
+
+**Why:** Direct continuation of the 2026-12-01 incident — Angel One's login endpoint got throttled/blocked for the droplet's IP, taking quote/candle data down even after the non-fatal-startup fix. The user decided to add Zebu (a second broker's API) as a real second data source rather than just tolerating Angel One outages, and to make whichever one is "primary" a config value so it's cheap to flip back. As of this change, **`MARKET_DATA_PROVIDER=zebu` is the default** (primary=Zebu, fallback=Angel One) — set it to `angelone` in `.env` to flip the roles back.
+
+**What changed:**
+- `ai_engine/providers/zebu.py` — new `ZebuProvider(MarketDataProvider)`. Auth via Bearer access token from `config.zebu_credentials.get_access_token()`. Quotes via `POST /NorenWClientAPI/GetQuotes` (one token per call — Zebu's API has no batch quote call, unlike Angel One's 50-per-batch). Candles via `TPSeries` (intraday) / `EODChartData` (daily). Symbol mapping: Angel One token → `"SYMBOL-EQ"` (reads `data/instrument_master.json` directly, same convention as `main.py`'s `_live_tradingsymbol`) → looked up in Zebu's own per-exchange master file (`{EXCH}_symbols.txt.zip`, downloaded+cached once/day under `data/zebu_masters/`).
+- `ai_engine/providers/fallback.py` — new `FallbackProvider(primary, secondary)`. Tries primary for `get_ltp`/`get_market_data` (secondary fills in tokens the primary didn't return) and `get_candles` (secondary tried only if primary's DataFrame came back empty). Exposes a `get_session()` passthrough for the handful of call sites that need the raw Angel One SDK session object directly.
+- `ai_engine/providers/registry.py` — `get_provider()` now constructs `FallbackProvider(primary, secondary)` per `MARKET_DATA_PROVIDER` env var (default `"zebu"`) instead of a bare `AngelOneProvider()`.
+- `ai_engine/config/zebu_credentials.py` — new. OAuth2 flow: `build_authorize_url()`, `exchange_code_for_token(code)` (SHA-256 checksum of `client_id+secret_key+code`), `refresh_access_token(refresh_token)`, token persistence in new SQLite table `zebu_oauth_token` (single row), `get_access_token()` (returns cached/persisted token, auto-refreshes within 60s of expiry, returns `None` if never logged in or refresh fails — callers must tolerate `None`, same pattern as `_get_smart()`).
+- `ai_engine/main.py` — new `GET /zebu/oauth/login` (redirects to Zebu's hosted login) and `GET /zebu/oauth/callback` (receives `?code=`, exchanges for tokens, persists). `routes/stockRoute.js` + `services/aiService.js` proxy these as `/api/zebu/oauth/login` (built from public `ZEBU_CLIENT_ID` directly in Node, no Python round-trip) and `/api/zebu/oauth/callback` (forwarded to Python, which holds the secret).
+
+**Required `.env` setup (user action, not yet done as of this writing):**
+- `ai_engine/.env`: `ZEBU_CLIENT_ID`, `ZEBU_SECRET_KEY`, `ZEBU_REDIRECT_URL` (e.g. `https://tradeze.in/api/zebu/oauth/callback`), optional `ZEBU_ENV=sandbox` (default production `go.mynt.in`; sandbox is `uat.mynt.in`, differences from production undocumented), optional `MARKET_DATA_PROVIDER=angelone` to flip primary back.
+- Root `.env` (Node): `ZEBU_CLIENT_ID` (same value, public — not the secret), optional `ZEBU_ENV`.
+- In Zebu's MYNT app → Profile → Client Code → API Key: register the redirect URL above and a **Primary IP Address (mandatory)** — the droplet's IP. Unconfirmed whether this is required for sandbox too.
+- One-time (cadence unknown — refresh_token lifetime isn't documented by Zebu) manual step: visit `/api/zebu/oauth/login` in a browser, log in with Zebu password+OTP/TOTP, get redirected back. After that, `get_access_token()` refreshes automatically until the refresh_token itself stops working, at which point this step repeats.
+
+**Known caveats:**
+- **Zebu's `GetQuotes` has no total buy/sell quantity field** (`tbq`/`tsq` — only in their WebSocket depth feed, not fetched here) and no previous-close field. `ZebuProvider.get_market_data()` approximates `buy_pct`/`sell_pct` from level-1 depth only (`bq1`/`sq1`) and leaves `pct_change`/`prev_close` at 0 — **not equivalent to `AngelOneProvider`'s true order-book dominance.** Anything that leans on dominance accuracy will be degraded while a Zebu-sourced snapshot is in play.
+- **Zebu's per-exchange master file column layout is not officially documented.** The parser in `zebu.py` (`_zebu_master`) guesses comma-or-pipe delimiting and `[symbol, token, ...]` column order from third-party sources, not Zebu's own docs. **Must be verified against a real downloaded file** once working credentials exist — first thing to check if `ZebuProvider` returns nothing.
+- **This does NOT touch the ORB engine** (`stock_intraday.html` / `stock_intraday_simulator.html`'s `_orb_raw_quotes`, `_orb_capture_sync`, `_orb_trigger_poll_sync`) — those call the raw Angel One session directly (`_get_smart()`), bypassing `get_provider()` entirely, by design (unchanged from before). ORB candidate scanning is still 100% Angel-One-dependent regardless of `MARKET_DATA_PROVIDER`. Same for live order placement (`_live_place_order_sync`'s `placeOrder` call) — LTP lookup goes through `get_provider()` (so it does get the fallback), but the actual order still only ever goes to Angel One.
+- Zebu quotes are one-token-per-call with no documented batching — `get_ltp`/`get_market_data` over large token lists (e.g. a 500-stock universe) will be far slower and more rate-limit-prone via Zebu than Angel One's 50-per-batch. Not an issue for the current call sites (all small token counts) but would be if ORB scanning were ever routed through this path.
 
 ---
 

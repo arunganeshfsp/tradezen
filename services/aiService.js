@@ -4,6 +4,22 @@ const AI_ENGINE_URL = process.env.AI_ENGINE_URL || "http://localhost:8000";
 
 class AIService {
 
+    // 🔹 Zebu OAuth callback — forwards the authorization code to Python,
+    // which exchanges it for tokens and persists them. Returns {status, html}.
+    async zebuOAuthCallback(code) {
+        try {
+            const res = await axios.get(`${AI_ENGINE_URL}/zebu/oauth/callback`, {
+                params: { code },
+                timeout: 15000,
+            });
+            return { status: res.status, html: res.data };
+        } catch (err) {
+            const status = err.response?.status || 502;
+            const html = err.response?.data || "<h3>Zebu login failed — engine unreachable.</h3>";
+            return { status, html };
+        }
+    }
+
     // 🔹 AI Signal
     async getSignal() {
         try {

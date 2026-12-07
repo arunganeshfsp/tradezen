@@ -1,0 +1,104 @@
+import os
+import hashlib
+import time
+import threading
+import requests
+from dotenv import load_dotenv
+
+env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env')
+load_dotenv(env_path)
+
+ZEBU_CLIENT_ID    = os.getenv("ZEBU_CLIENT_ID")
+ZEBU_SECRET_KEY   = os.getenv("ZEBU_SECRET_KEY")
+ZEBU_REDIRECT_URL = os.getenv("ZEBU_REDIRECT_URL")
+ZEBU_ENV          = os.getenv("ZEBU_ENV", "production")  # "production" or "sandbox"
+
+ZEBU_BASE_URL = "https://uat.mynt.in" if ZEBU_ENV == "sandbox" else "https://go.mynt.in"
+
+
+def zebu_configured() -> bool:
+    return bool(ZEBU_CLIENT_ID and ZEBU_SECRET_KEY and ZEBU_REDIRECT_URL)
+
+
+def build_authorize_url() -> str:
+    """URL to send the user's browser to for the one-time (or periodic) login step."""
+    return f"{ZEBU_BASE_URL}/OAuthlogin/authorize/oauth?client_id={ZEBU_CLIENT_ID}"
+
+
+def exchange_code_for_token(code: str) -> dict:
+    """Exchange an OAuth authorization code for access_token + refresh_token.
+    Raises on failure (stat != 'Ok')."""
+    checksum = hashlib.sha256(f"{ZEBU_CLIENT_ID}{ZEBU_SECRET_KEY}{code}".encode()).hexdigest()
+    resp = requests.post(
+        f"{ZEBU_BASE_URL}/NorenWClientAPI/GenAcsTok",
+        data=f'jData={{"code": "{code}", "checksum": "{checksum}"}}',
+        headers={"Content-Type": "text/plain"},
+        timeout=15,
+    )
+    data = resp.json()
+    if data.get("stat") != "Ok":
+        raise Exception(f"Zebu token exchange failed: {data.get('emsg', data)}")
+    return data
+
+
+def refresh_access_token(refresh_token: str) -> dict:
+    """Raises on failure (stat != 'Ok'). Zebu does not return a new refresh_token here."""
+    resp = requests.post(
+        f"{ZEBU_BASE_URL}/NorenWClientAPI/RefreshToken",
+        data=f'jData={{"refresh_token": "{refresh_token}"}}',
+        headers={"Content-Type": "text/plain"},
+        timeout=15,
+    )
+    data = resp.json()
+    if data.get("stat") != "Ok":
+        raise Exception(f"Zebu token refresh failed: {data.get('emsg', data)}")
+    return data
+
+
+def persist_token(access_token: str, refresh_token: str, expires_in: str | int) -> None:
+    from storage.sqlite_store import get_conn, zebu_token_set
+    expires_at = str(int(time.time()) + int(expires_in))
+    conn = get_conn()
+    zebu_token_set(conn, access_token, refresh_token, expires_at)
+    conn.close()
+
+
+def load_persisted_token() -> dict | None:
+    from storage.sqlite_store import get_conn, zebu_token_get
+    conn = get_conn()
+    tok = zebu_token_get(conn)
+    conn.close()
+    return tok
+
+
+_token_lock  = threading.Lock()
+_cached_tok  = {"access_token": None, "expires_at": 0.0}
+
+
+def get_access_token() -> str | None:
+    """Valid Bearer token for Zebu calls, refreshing from the stored refresh_token
+    when the cached/persisted access_token is within 60s of expiry. Returns None
+    if no token has ever been issued (user hasn't done the one-time login yet)
+    or the refresh_token itself has stopped working."""
+    now = time.time()
+    with _token_lock:
+        if _cached_tok["access_token"] and now < _cached_tok["expires_at"] - 60:
+            return _cached_tok["access_token"]
+        tok = load_persisted_token()
+        if not tok:
+            return None
+        if now < float(tok["expires_at"]) - 60:
+            _cached_tok["access_token"] = tok["access_token"]
+            _cached_tok["expires_at"]   = float(tok["expires_at"])
+            return tok["access_token"]
+        try:
+            refreshed  = refresh_access_token(tok["refresh_token"])
+            expires_in = int(refreshed.get("expires_in", 3600))
+            persist_token(refreshed["access_token"], tok["refresh_token"], expires_in)
+            _cached_tok["access_token"] = refreshed["access_token"]
+            _cached_tok["expires_at"]   = now + expires_in
+            return refreshed["access_token"]
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"[Zebu] token refresh failed: {e}")
+            return None

@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 
 from fastapi import FastAPI, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 from config.credentials import get_smart_api
@@ -577,6 +577,34 @@ app = FastAPI(title="TradeZen AI Engine", lifespan=lifespan)
 @app.get("/")
 def root():
     return {"status": "ok"}
+
+
+# ──────────────────────────────────────────────
+# Zebu OAuth — one-time (or periodic, interval unknown) manual login step.
+# Zebu's login happens on their own hosted page, not via a headless TOTP
+# call like Angel One — see agent-artifacts/context/data-layer.md (2026-12-07).
+# ──────────────────────────────────────────────
+@app.get("/zebu/oauth/login")
+def zebu_oauth_login():
+    from config.zebu_credentials import build_authorize_url, zebu_configured
+    if not zebu_configured():
+        return JSONResponse(status_code=503, content={"error": "Zebu credentials not configured in .env"})
+    return RedirectResponse(build_authorize_url())
+
+
+@app.get("/zebu/oauth/callback")
+def zebu_oauth_callback(code: str = "", stat: str = ""):
+    from config.zebu_credentials import exchange_code_for_token, persist_token
+    if not code:
+        return HTMLResponse("<h3>Zebu login failed — no authorization code received.</h3>", status_code=400)
+    try:
+        tok = exchange_code_for_token(code)
+        persist_token(tok["access_token"], tok["refresh_token"], tok.get("expires_in", 3600))
+        log.info("[Zebu] OAuth login successful — token persisted")
+        return HTMLResponse("<h3>✅ Zebu connected. You can close this tab.</h3>")
+    except Exception as e:
+        log.error(f"[Zebu] OAuth callback failed: {e}")
+        return HTMLResponse(f"<h3>Zebu login failed: {e}</h3>", status_code=502)
 
 
 @app.get("/signal")

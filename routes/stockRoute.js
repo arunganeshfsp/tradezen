@@ -19,6 +19,26 @@ function _paperAuth(req, res, next) {
   }
 }
 
+// ─── GET /api/zebu/oauth/login ────────────────────────────────────────────────
+// Redirects straight to Zebu's own login page — built from the public
+// ZEBU_CLIENT_ID only (the secret stays in ai_engine/.env, used only for the
+// server-side token exchange in the callback below).
+const ZEBU_BASE_URL = (process.env.ZEBU_ENV === "sandbox") ? "https://uat.mynt.in" : "https://go.mynt.in";
+router.get("/zebu/oauth/login", (req, res) => {
+  if (!process.env.ZEBU_CLIENT_ID) {
+    return res.status(503).send("ZEBU_CLIENT_ID not set in .env");
+  }
+  res.redirect(`${ZEBU_BASE_URL}/OAuthlogin/authorize/oauth?client_id=${process.env.ZEBU_CLIENT_ID}`);
+});
+
+// ─── GET /api/zebu/oauth/callback ──────────────────────────────────────────────
+// Zebu redirects the browser here with ?code=... after login; forward it to
+// Python for the actual token exchange (needs the secret key) and persistence.
+router.get("/zebu/oauth/callback", async (req, res) => {
+  const { html, status } = await aiService.zebuOAuthCallback(req.query.code || "");
+  res.status(status).send(html);
+});
+
 // ─── GET /api/ai-signal ───────────────────────────────────────────────────────
 // Proxies to Python FastAPI engine → /signal
 // Consumed by fno_signal.html and ai_signal.html
