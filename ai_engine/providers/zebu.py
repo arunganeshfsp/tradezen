@@ -2,9 +2,11 @@
 Zebu (MYNT OAuth / Noren) implementation of MarketDataProvider.
 
 Known gaps vs Angel One — see agent-artifacts/context/data-layer.md:
-  - GetQuotes has no total buy/sell quantity (tbq/tsq), only level-1 depth
-    (bq1/sq1) and no previous-close field — buy_pct/sell_pct/pct_change here
-    are rough level-1 approximations, not equivalent to AngelOneProvider's.
+  - GetQuotes has no true exchange-wide total buy/sell quantity (tbq/tsq —
+    that's WebSocket-only). buy_pct/sell_pct here sum the 5 depth levels
+    GetQuotes does return (bq1..bq5 / sq1..sq5) — closer than top-of-book
+    alone, but still capped at L5, not the full book. pct_change/prev_close
+    aren't available from GetQuotes at all and stay at 0.
   - One token per GetQuotes call (no batching).
   - Zebu's per-exchange symbol-master file layout (column order/delimiter) is
     not officially documented — the parser below is a best guess from
@@ -178,9 +180,12 @@ class ZebuProvider(MarketDataProvider):
                 d = resp.json()
                 if d.get("stat") != "Ok" or d.get("lp") is None:
                     continue
-                bq1 = int(float(d.get("bq1") or 0))
-                sq1 = int(float(d.get("sq1") or 0))
-                total = bq1 + sq1
+                # 5-level depth sum — closer to Angel One's exchange-wide total
+                # buy/sell quantity than top-of-book alone, though still not
+                # identical (tbq/tsq cover the full book; GetQuotes caps at L5).
+                bq = sum(int(float(d.get(f"bq{i}") or 0)) for i in range(1, 6))
+                sq = sum(int(float(d.get(f"sq{i}") or 0)) for i in range(1, 6))
+                total = bq + sq
                 out.append(MarketSnapshot(
                     token    = str(tok),
                     ltp      = round(float(d["lp"]), 2),
@@ -188,10 +193,10 @@ class ZebuProvider(MarketDataProvider):
                     high     = round(float(d.get("h") or 0), 2),
                     low      = round(float(d.get("l") or 0), 2),
                     volume   = int(float(d.get("v") or 0)),
-                    buy_qty  = bq1,
-                    sell_qty = sq1,
-                    buy_pct  = round(bq1 / total * 100, 1) if total else 0.0,
-                    sell_pct = round(sq1 / total * 100, 1) if total else 0.0,
+                    buy_qty  = bq,
+                    sell_qty = sq,
+                    buy_pct  = round(bq / total * 100, 1) if total else 0.0,
+                    sell_pct = round(sq / total * 100, 1) if total else 0.0,
                 ))
             except Exception as e:
                 log.warning(f"[Zebu] get_market_data {tok}: {e}")
