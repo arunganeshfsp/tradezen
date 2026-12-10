@@ -150,6 +150,7 @@ class AngelOneProvider(MarketDataProvider):
                         sell_qty      = sq,
                         buy_pct       = round(bq / total_qty * 100, 1) if total_qty else 0.0,
                         sell_pct      = round(sq / total_qty * 100, 1) if total_qty else 0.0,
+                        vwap          = round(float(item.get("averageTradePrice") or 0), 2),
                     ))
             except Exception as e:
                 log.warning(f"[AngelOne] get_market_data batch {i}: {e}")

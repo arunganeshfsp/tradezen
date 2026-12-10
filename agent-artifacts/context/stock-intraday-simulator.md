@@ -7,10 +7,16 @@
 - `ai_engine/main.py` — background engine + 3 FastAPI endpoints
 - `routes/stockRoute.js` — 3 Node proxy routes under `/api/simulator/*`
 
-**Last updated:** 2026-11-01 ("Show stocks in this universe" preview button)
+**Last updated:** 2026-12-10 (ORB engine wired into the Zebu/Angel One fallback)
 
 Extra files added for the matrix feature:
 - `public/stock_intraday_matrix.html` — new login-gated page (tabbed 3×3 grid, personal only)
+
+---
+
+## 2026-12-10 — ORB quote fetching no longer Angel-One-only
+
+`_orb_raw_quotes()` (and every function that calls it — capture, trigger poll, outcome poll, EOD fill, live-state refresh, square-off) now goes through `get_provider()` instead of a raw Angel One session, so candidate scanning survives an Angel One outage instead of logging `[ORB-SIM] capture aborted — no SmartAPI session` and doing nothing. Full writeup (including what was deliberately left Angel-One-only — the bench_high/low candle correction, the ORB backtest, and the single-trade chart endpoint) is in `agent-artifacts/context/data-layer.md`'s 2026-12-10 entry, since it's a provider-layer change, not a UI/simulator-specific one.
 
 ---
 

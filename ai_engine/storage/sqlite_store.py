@@ -136,11 +136,28 @@ def _ensure_tables(conn: sqlite3.Connection):
             access_token  TEXT NOT NULL,
             refresh_token TEXT NOT NULL,
             expires_at    TEXT NOT NULL,
-            updated_at    TEXT NOT NULL
+            updated_at    TEXT NOT NULL,
+            uid           TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
     """)
     conn.commit()
     _migrate_orb_user_scope(conn)
+    _migrate_zebu_uid(conn)
+
+
+def _migrate_zebu_uid(conn: sqlite3.Connection):
+    """zebu_oauth_token predates the uid column (needed for the WebSocket auth
+    handshake) — add it for tables created before 2026-12-10."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(zebu_oauth_token)")}
+    if "uid" not in cols:
+        conn.execute("ALTER TABLE zebu_oauth_token ADD COLUMN uid TEXT")
+        conn.commit()
 
 
 def _migrate_orb_user_scope(conn: sqlite3.Connection):
@@ -552,19 +569,41 @@ def stock_universe_clear(conn, source: str) -> int:
 # ── Zebu OAuth token (single row — one shared broker session for the app) ─────
 
 def zebu_token_get(conn) -> dict | None:
-    row = conn.execute("SELECT access_token, refresh_token, expires_at FROM zebu_oauth_token WHERE id=1").fetchone()
+    row = conn.execute("SELECT access_token, refresh_token, expires_at, uid FROM zebu_oauth_token WHERE id=1").fetchone()
     return dict(row) if row else None
 
 
-def zebu_token_set(conn, access_token: str, refresh_token: str, expires_at: str) -> None:
+def zebu_token_set(conn, access_token: str, refresh_token: str, expires_at: str, uid: str | None = None) -> None:
+    """uid defaults to the previous row's value when not given (token refresh
+    doesn't re-send it)."""
     conn.execute(
-        """INSERT INTO zebu_oauth_token (id, access_token, refresh_token, expires_at, updated_at)
-           VALUES (1, ?, ?, ?, datetime('now', 'localtime'))
+        """INSERT INTO zebu_oauth_token (id, access_token, refresh_token, expires_at, uid, updated_at)
+           VALUES (1, ?, ?, ?, ?, datetime('now', 'localtime'))
            ON CONFLICT(id) DO UPDATE SET
                access_token=excluded.access_token,
                refresh_token=excluded.refresh_token,
                expires_at=excluded.expires_at,
+               uid=COALESCE(excluded.uid, zebu_oauth_token.uid),
                updated_at=excluded.updated_at""",
-        (access_token, refresh_token, expires_at),
+        (access_token, refresh_token, expires_at, uid),
+    )
+    conn.commit()
+
+
+# ── Generic app settings (single key/value rows, e.g. broker gate choice) ─────
+
+def app_setting_get(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def app_setting_set(conn, key: str, value: str) -> None:
+    conn.execute(
+        """INSERT INTO app_settings (key, value, updated_at)
+           VALUES (?, ?, datetime('now', 'localtime'))
+           ON CONFLICT(key) DO UPDATE SET
+               value=excluded.value,
+               updated_at=excluded.updated_at""",
+        (key, value),
     )
     conn.commit()

@@ -32,6 +32,7 @@ class MarketSnapshot:
     volume:     int     = 0
     buy_qty:    int     = 0
     sell_qty:   int     = 0
+    vwap:       float   = 0.0
 
     open_interest: int  = 0
 

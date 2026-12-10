@@ -3,7 +3,11 @@
 **Page:** `public/stock_intraday.html` (direct URL only — NOT linked in any nav; personal use)
 **Status:** active
 **Created:** 2026-07-15
-**Last updated:** 2026-11-01 ("Show stocks in this universe" preview button)
+**Last updated:** 2026-12-10 (ORB engine wired into the Zebu/Angel One fallback)
+
+## 2026-12-10 — ORB quote fetching no longer Angel-One-only
+
+Same engine as the simulator (`_orb_capture_sync`/`_orb_trigger_poll_sync`/etc. in `main.py` are shared by both pages) — candidate scanning now survives an Angel One outage via the Zebu fallback instead of aborting with `[ORB-SIM] capture aborted — no SmartAPI session`. Full writeup in `agent-artifacts/context/data-layer.md`'s 2026-12-10 entry. **Live order placement itself (`placeOrder`) is untouched and still Angel-One-only** — this fix is scoped to candidate data/scanning, not to where real orders get routed.
 
 ## 2026-11-01 — "Show stocks in this universe" button
 

@@ -1,7 +1,7 @@
 # Context: data-layer
 
-**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-07 (Zebu added as config-selectable primary provider, Angel One as its fallback)
+**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
+**Last updated:** 2026-12-10 (AI Signal engine ported to run on Zebu, with Angel One as fallback)
 
 ---
 
@@ -21,6 +21,54 @@
 - Root `.env` (Node): `ZEBU_CLIENT_ID` (same value, public — not the secret), optional `ZEBU_ENV`.
 - In Zebu's MYNT app → Profile → Client Code → API Key: register the redirect URL above and a **Primary IP Address (mandatory)** — the droplet's IP. Unconfirmed whether this is required for sandbox too.
 - One-time (cadence unknown — refresh_token lifetime isn't documented by Zebu) manual step: visit `/api/zebu/oauth/login` in a browser, log in with Zebu password+OTP/TOTP, get redirected back. After that, `get_access_token()` refreshes automatically until the refresh_token itself stops working, at which point this step repeats.
+
+## 2026-12-10 — AI Signal engine ported to Zebu (option chain + live feed)
+
+**Why:** The AI Signal engine (`SignalEngine` → `trade_flow.html`/`ai_signal.html`/`fno_signal.html`) was the one remaining Angel-One-only subsystem — it calls `smart.ltpData`/`im.get_option_chain`/`im.get_atm_tokens` and Angel One's own websocket directly in `lifespan()`, bypassing `get_provider()` entirely, so it went dark whenever Angel One was unreachable even with Zebu healthy. User's stated direction: slowly deprecate Angel One, starting here. Confirmed feasible by downloading and reading the actual `myntapi` PyPI package source (not just docs) — Zebu genuinely has both a live WebSocket feed and a direct `/GetOptionChain` endpoint, contrary to what the 2026-12-07 entry assumed.
+
+**What changed:**
+- `providers/zebu.py` — added `search_scrip()`, `nifty_index_token()` (resolves the NSE index token via `/SearchScrip`, since the EQ-only symbol-master download doesn't cover it), `get_option_chain()` (`POST /GetOptionChain` — Zebu resolves ATM±count strikes server-side, unlike Angel One where we build this from a locally downloaded instrument master), and `ltp_by_zebu_token()` (quote lookup by a token already in Zebu's own numbering, as opposed to `get_ltp`/`get_market_data` which take an Angel One token and translate it).
+- `providers/base.py` — `MarketSnapshot` gained `vwap` (from the earlier same-day entry below).
+- `data/zebu_websocket_client.py` — new. Replicates Zebu's Noren WebSocket protocol directly (`wss://go.mynt.in/NorenWSAPI/`, auth handshake, `tk`/`tf`/`dk`/`df` message types) — verified against the real `myntapi` package source, not just summarized docs. We don't depend on that package; same as the REST calls in `zebu.py`, this just replicates the wire protocol with a plain `websocket.WebSocketApp`. Merges `tf` delta ticks onto the last full snapshot per token before translating (Angel One's own feed always sends full depth per tick; Noren's split tk/tf model doesn't), then feeds the same shared `MarketState.update()` the Angel One path uses — `SignalEngine` itself didn't need to change.
+- `main.py` — new `_start_zebu_signal_engine()`, tried first in `lifespan()` when `get_primary_name() == "zebu"`; falls back to the existing Angel One path (unchanged) on any exception or `False`. Builds `chain_map` in the same `{"strike", "ce", "pe"}` row shape `InstrumentMaster.get_option_chain()` (Angel One) produces, so downstream consumers don't care which broker built it.
+- `config/zebu_credentials.py` / `storage/sqlite_store.py` — `zebu_oauth_token` gained a `uid` column (migrated via `_migrate_zebu_uid`, existing rows get `uid=NULL` until the next login) — needed for the WebSocket auth handshake, which REST calls didn't need. New `get_uid()` accessor. **Requires one re-login** (`/mgmt/broker-gate.html` → "Re-run Zebu login", or `/api/zebu/oauth/login` directly) after deploying this, so `uid` gets populated — the signal engine falls back to Angel One until that's done.
+
+**Known caveats — needs a market-hours live smoke test, not yet done:**
+- Zebu's `/GetOptionChain` response field names (`exch`/`tsym`/`token`/`optt`/`strprc`) and the `tradingsymbol` parameter's expected format (bare underlying name like `"NIFTY"` vs. a specific futures contract symbol) are from third-party docs, not a verified live call.
+- The WebSocket tick field names (`lp`, `v`, `oi`, `bq1`..`bq5`, `sq1`..`sq5`, `ft`) match the same convention our own REST `GetQuotes` parsing already relies on and the general Noren-platform convention, but haven't been confirmed against an actual live message either. Check `[Zebu-WS]`-tagged logs on the first live run during market hours.
+- `nifty_index_token()`'s match on `instname`/`tsym` to identify the index row among `SearchScrip` results is a best guess — logs every candidate row it saw if it can't confidently match, specifically so this is easy to diagnose.
+- Backtest (`_orb_backtest_sync`) and the single-trade candle chart endpoint remain Angel-One-only (unrelated to this change — see the ORB entry below).
+
+## 2026-12-10 — Broker Gate: switch the primary provider at runtime, no restart
+
+**Why:** `MARKET_DATA_PROVIDER` (the 2026-12-07 env var) only takes effect at process start — switching brokers meant SSH in, edit `.env`, restart. User asked for a UI control to change it "whenever we need."
+
+**What changed:**
+- `storage/sqlite_store.py` — new generic `app_settings(key, value, updated_at)` table + `app_setting_get`/`app_setting_set` helpers (reusable for future one-off toggles, not broker-gate-specific).
+- `providers/fallback.py` — `FallbackProvider.swap_primary()` flips `_primary`/`_secondary` in place on the live instance.
+- `providers/registry.py` — on first `get_provider()` call, the initial primary now comes from the persisted `app_settings` row (`broker_gate_primary`) if one exists, falling back to `MARKET_DATA_PROVIDER` otherwise. New `get_primary_name()` and `set_primary_provider(name)` — the latter calls `swap_primary()` on the live `FallbackProvider` (so the switch is instant, no re-instantiation, no restart) and persists the choice so it survives one too.
+- `main.py` — `GET /broker-gate` (current primary/secondary + Zebu configured/token-saved + Angel One session-active flags) and `POST /broker-gate` (`{"primary": "zebu"|"angelone"}`) — the status check reads cached state only (module-level `smart` var, `load_persisted_token()`), it never forces a fresh Angel One login or Zebu refresh just to report status.
+- `routes/stockRoute.js` — `GET`/`POST /api/broker-gate`, plain `aiService.proxy()` passthrough.
+- `public/mgmt/broker-gate.html` — new admin page (same unlinked-by-design `/mgmt/*` pattern as `stock-inventory.html`): shows active primary→fallback route and broker health, a dropdown + confirm-gated Switch button. Cross-linked with `stock-inventory.html`'s topbar.
+
+**Known caveats:**
+- The switch is app-wide and immediate — there's no per-request or per-page override.
+- "Angel One session active" only reflects whether something has used that session since the last restart (sessions are created lazily); it being "inactive" doesn't mean Angel One itself is down.
+- No authentication beyond the page being unlinked from nav (same as the rest of `/mgmt/*`) — don't link it from anywhere user-facing.
+
+## 2026-12-10 — ORB engine wired into the Zebu/Angel One fallback too
+
+**Why:** The 2026-12-07 Zebu work only covered code already going through `get_provider()` — the ORB engine's own quote fetcher, `_orb_raw_quotes(smart_s, tokens, exchange)`, took a raw Angel One session directly and bypassed the abstraction entirely. Confirmed in production logs: `[ORB-SIM] capture aborted — no SmartAPI session` — every live-path ORB function (`_orb_capture_sync`, `_orb_trigger_poll_sync`, `_orb_outcome_poll_sync`, `_orb_eod_sync`, `/simulator/state`'s open-trade quote refresh, square-off's exit price) aborted outright whenever Angel One was unreachable, regardless of Zebu being configured and working. This was originally deferred because Zebu's `GetQuotes` seemed to lack real dominance data — the 2026-12-10 5-level-depth fix (below) narrowed that gap enough to make it worth doing.
+
+**What changed:**
+- `MarketSnapshot` (`providers/base.py`) gained a `vwap` field — needed for ORB's stop-loss-basis calc, previously only available via Angel One's raw `averageTradePrice`. Populated in both `AngelOneProvider` (from `averageTradePrice`) and `ZebuProvider` (from `ap`).
+- `ZebuProvider.get_market_data()` — `buy_pct`/`sell_pct` now sum **all 5 depth levels** `GetQuotes` returns (`bq1`..`bq5` / `sq1`..`sq5`), not just top-of-book. Materially closer to Angel One's true dominance than the original level-1-only version (still capped at L5, not the full exchange-wide total — see `zebu.py`'s module docstring).
+- `_orb_raw_quotes(tokens, exchange)` (main.py) — dropped the `smart_s` parameter entirely; now calls `get_provider().get_market_data(...)` internally, so it gets the Zebu→Angel One (or Angel One→Zebu, per `MARKET_DATA_PROVIDER`) fallback automatically. All 6 call sites updated to drop the now-unused `smart_s` argument, and the `if not smart_s: return`/`if smart_s else {}` guards that used to abort each caller early were removed (`_orb_capture_sync`, `_orb_trigger_poll_sync`, `_orb_outcome_poll_sync`, `_orb_eod_sync`, `/simulator/state`, square-off).
+
+**Deliberately left Angel-One-only (not fixed):**
+- `_orb_capture_sync`'s bench_high/bench_low 1-min candle *correction* (`fetch_candles(smart_s, ...)`) — already degrades gracefully (falls back to the quote-based high/low when it fails), so leaving it as-is was lower risk than porting it.
+- `_orb_backtest_sync` (`[ORB-BT]` tag) — full-day 1-min candle backtest feature, not part of the live-scanning complaint this fix targets. Zebu's `TPSeries` has no documented range/rate limit for this kind of bulk historical pull, so it's an open question whether it'd even hold up — left alone for now.
+- The single-trade candle-chart endpoint (`fetch_candles(smart_s, ...)` near line 10384) — on-demand chart display, not the continuously-running scanning/trigger/outcome loop. Also: `get_provider().get_candles()`'s documented return columns are lowercase (`open, high, low, close, volume`) while the raw `fetch_candles()` DataFrame this endpoint consumes uses capitalized columns (`High`, `Low`, ...) — porting it would need the consuming code's column references updated too, not just the fetch call.
 
 **Known caveats:**
 - **Zebu's `GetQuotes` has no true exchange-wide total buy/sell quantity** (`tbq`/`tsq` — only in their WebSocket depth feed, not fetched here) and no previous-close field. `ZebuProvider.get_market_data()` (2026-12-10 fix) sums all **5 depth levels** `GetQuotes` does return (`bq1`..`bq5` / `sq1`..`sq5`) for `buy_pct`/`sell_pct` — a materially better approximation than the original level-1-only version, but still capped at L5, not the full book. `pct_change`/`prev_close` stay at 0 (no such field in `GetQuotes` at all). **Not identical to `AngelOneProvider`'s true order-book dominance**, but close enough that dominance-based filtering (e.g. ORB) is a real option on Zebu now, not just a degraded fallback — worth re-evaluating whether to route ORB through `get_provider()` given this.

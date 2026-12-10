@@ -22,6 +22,7 @@ import time
 import zipfile
 import logging
 import threading
+import urllib.parse
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -57,6 +58,7 @@ class ZebuProvider(MarketDataProvider):
     def __init__(self):
         self._angel_sym_cache: dict = {}
         self._zebu_master_cache: dict = {}   # exchange -> {symbol: token}
+        self._nifty_index_token: str | None = None
         self._lock = threading.Lock()
 
     # ── Session ──────────────────────────────────────────────────────────────
@@ -138,6 +140,106 @@ class ZebuProvider(MarketDataProvider):
             return None
         return self._zebu_master(exchange).get(symbol)
 
+    # ── Search / option chain (for the AI Signal engine — see
+    #    agent-artifacts/context/data-layer.md, 2026-12-10 entry) ──────────────
+
+    def search_scrip(self, exchange: str, text: str) -> list[dict]:
+        """POST /SearchScrip — partial-text contract search. Used to resolve
+        tokens (e.g. the NIFTY index) that aren't NSE EQ and so aren't covered
+        by the symbol-master download used elsewhere in this file."""
+        headers = self._headers()
+        if not headers:
+            return []
+        try:
+            resp = requests.post(
+                f"{ZEBU_BASE_URL}/NorenWClientAPI/SearchScrip",
+                data=f'jData={{"uid": "", "exch": "{exchange}", "stext": "{urllib.parse.quote_plus(text)}"}}',
+                headers=headers, timeout=_HTTP_TIMEOUT,
+            )
+            d = resp.json()
+            if d.get("stat") != "Ok":
+                return []
+            return d.get("values", [])
+        except Exception as e:
+            log.warning(f"[Zebu] search_scrip {exchange}/{text}: {e}")
+            return []
+
+    def nifty_index_token(self) -> str | None:
+        """Zebu's own token for the NIFTY 50 index (NSE). Cached per instance.
+
+        Zebu's NSE symbol-master download (used by _zebu_master above) only
+        confirmed to cover EQ rows — this uses SearchScrip instead, since the
+        index isn't guaranteed to be in that file. The exact instname/tsym
+        convention Zebu uses for the index row is unverified (no live test
+        run yet) — this matches on common Noren-platform conventions and logs
+        every candidate row so a human can confirm/adjust after a live check."""
+        if self._nifty_index_token is not None:
+            return self._nifty_index_token
+        results = self.search_scrip("NSE", "NIFTY")
+        if not results:
+            log.warning("[Zebu] SearchScrip NSE/NIFTY returned nothing")
+            return None
+        for r in results:
+            tsym = str(r.get("tsym", "")).upper()
+            if r.get("instname") in ("UNDIND", "INDEX") or tsym in ("NIFTY 50", "NIFTY-INDEX", "NIFTY INDEX", "NIFTY"):
+                self._nifty_index_token = str(r.get("token"))
+                log.info(f"[Zebu] NIFTY index token resolved: {self._nifty_index_token} (tsym={tsym})")
+                return self._nifty_index_token
+        log.warning(f"[Zebu] could not identify NIFTY index row among candidates: {results}")
+        return None
+
+    def get_option_chain(self, exchange: str, tradingsymbol: str, strike_price: float, count: int = 5) -> list[dict]:
+        """POST /GetOptionChain — Zebu resolves the ATM±count strikes server
+        side (unlike Angel One, where we build this from a locally downloaded
+        instrument master). Response field names (exch/tsym/token/optt/strprc)
+        are best-effort from third-party docs, not verified against a live
+        call — log the raw response the first time this runs so it can be
+        checked. `tradingsymbol` is the underlying's name (e.g. "NIFTY");
+        whether Zebu expects the bare underlying or a specific futures
+        contract symbol here is also unverified."""
+        headers = self._headers()
+        if not headers:
+            return []
+        try:
+            resp = requests.post(
+                f"{ZEBU_BASE_URL}/NorenWClientAPI/GetOptionChain",
+                data=f'jData={{"uid": "", "exch": "{exchange}", '
+                     f'"tsym": "{urllib.parse.quote_plus(tradingsymbol)}", '
+                     f'"strprc": "{strike_price}", "cnt": "{count}"}}',
+                headers=headers, timeout=_HTTP_TIMEOUT,
+            )
+            d = resp.json()
+            if isinstance(d, dict) and d.get("stat") != "Ok":
+                log.warning(f"[Zebu] GetOptionChain failed: {d}")
+                return []
+            values = d.get("values", []) if isinstance(d, dict) else d
+            log.debug(f"[Zebu] GetOptionChain raw response: {values}")
+            return values or []
+        except Exception as e:
+            log.warning(f"[Zebu] get_option_chain {exchange}/{tradingsymbol}: {e}")
+            return []
+
+    def ltp_by_zebu_token(self, zebu_token: str, exchange: str) -> float | None:
+        """GetQuotes by a token already in Zebu's own numbering (e.g. from
+        nifty_index_token() or get_option_chain()) — unlike get_ltp()/
+        get_market_data() above, which take an Angel One token and translate
+        it via the NSE EQ symbol-master lookup."""
+        headers = self._headers()
+        if not headers:
+            return None
+        try:
+            resp = requests.post(
+                f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
+                data=f'jData={{"uid": "", "exch": "{exchange}", "token": "{zebu_token}"}}',
+                headers=headers, timeout=_HTTP_TIMEOUT,
+            )
+            d = resp.json()
+            if d.get("stat") == "Ok" and d.get("lp") is not None:
+                return round(float(d["lp"]), 2)
+        except Exception as e:
+            log.warning(f"[Zebu] ltp_by_zebu_token {exchange}/{zebu_token}: {e}")
+        return None
+
     # ── MarketDataProvider implementation ────────────────────────────────────
 
     def get_ltp(self, tokens: list[str], exchange: str = "NSE") -> dict[str, float]:
@@ -197,6 +299,7 @@ class ZebuProvider(MarketDataProvider):
                     sell_qty = sq,
                     buy_pct  = round(bq / total * 100, 1) if total else 0.0,
                     sell_pct = round(sq / total * 100, 1) if total else 0.0,
+                    vwap     = round(float(d.get("ap") or 0), 2),
                 ))
             except Exception as e:
                 log.warning(f"[Zebu] get_market_data {tok}: {e}")

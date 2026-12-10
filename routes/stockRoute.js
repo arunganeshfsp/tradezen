@@ -39,6 +39,28 @@ router.get("/zebu/oauth/callback", async (req, res) => {
   res.status(status).send(html);
 });
 
+// ─── GET /api/broker-gate ──────────────────────────────────────────────────────
+// Current primary/fallback MarketDataProvider + config status. Backs
+// public/mgmt/broker-gate.html.
+router.get("/broker-gate", async (req, res) => {
+  try {
+    const data = await aiService.proxy("GET", "/broker-gate", 8000);
+    res.json(data);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── POST /api/broker-gate ─────────────────────────────────────────────────────
+// Body: { primary: "zebu" | "angelone" } — switches the active broker at
+// runtime, no restart needed; persisted so it survives one too.
+router.post("/broker-gate", async (req, res) => {
+  try {
+    const data = await aiService.proxy("POST", "/broker-gate", 8000, { primary: req.body.primary });
+    res.json(data);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
 // ─── GET /api/ai-signal ───────────────────────────────────────────────────────
 // Proxies to Python FastAPI engine → /signal
 // Consumed by fno_signal.html and ai_signal.html

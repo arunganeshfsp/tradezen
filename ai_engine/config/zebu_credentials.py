@@ -55,11 +55,11 @@ def refresh_access_token(refresh_token: str) -> dict:
     return data
 
 
-def persist_token(access_token: str, refresh_token: str, expires_in: str | int) -> None:
+def persist_token(access_token: str, refresh_token: str, expires_in: str | int, uid: str | None = None) -> None:
     from storage.sqlite_store import get_conn, zebu_token_set
     expires_at = str(int(time.time()) + int(expires_in))
     conn = get_conn()
-    zebu_token_set(conn, access_token, refresh_token, expires_at)
+    zebu_token_set(conn, access_token, refresh_token, expires_at, uid)
     conn.close()
 
 
@@ -102,3 +102,10 @@ def get_access_token() -> str | None:
             import logging
             logging.getLogger(__name__).warning(f"[Zebu] token refresh failed: {e}")
             return None
+
+
+def get_uid() -> str | None:
+    """Zebu account uid — needed for the WebSocket auth handshake (not for
+    REST calls, which only need the Bearer token)."""
+    tok = load_persisted_token()
+    return tok.get("uid") if tok else None

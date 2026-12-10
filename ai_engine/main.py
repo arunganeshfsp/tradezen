@@ -152,6 +152,63 @@ def _yf_vix():
     return round(float(hist.iloc[-1]["Close"]), 2)
 
 
+def _start_zebu_signal_engine() -> bool:
+    """Start the AI Signal engine (NIFTY option chain + live feed) on Zebu
+    instead of Angel One. Returns True on success; lifespan() falls back to
+    the Angel One path on any failure (including False/exception here).
+    See agent-artifacts/context/data-layer.md (2026-12-10) — the option-chain
+    response fields and live-feed tick fields are unverified against an
+    actual live call; this needs a market-hours smoke test."""
+    global signal_engine, chain_map
+    from providers.zebu import ZebuProvider
+    from data.zebu_websocket_client import start_zebu_websocket
+
+    zebu = ZebuProvider()
+    nifty_token = zebu.nifty_index_token()
+    if not nifty_token:
+        raise RuntimeError("could not resolve Zebu NIFTY index token")
+
+    ltp = zebu.ltp_by_zebu_token(nifty_token, "NSE")
+    if not ltp:
+        raise RuntimeError("could not fetch NIFTY LTP from Zebu")
+    log.info(f"📊 NIFTY LTP (Zebu): {ltp}")
+
+    raw_chain = zebu.get_option_chain("NFO", "NIFTY", ltp, count=5)
+    if not raw_chain:
+        raise RuntimeError("Zebu option chain came back empty")
+
+    by_strike: dict[float, dict] = {}
+    for c in raw_chain:
+        try:
+            strike = float(c.get("strprc"))
+        except (TypeError, ValueError):
+            continue
+        optt  = str(c.get("optt", "")).upper()
+        token = str(c.get("token", ""))
+        if optt not in ("CE", "PE") or not token:
+            continue
+        row = by_strike.setdefault(strike, {"strike": strike})
+        row["ce" if optt == "CE" else "pe"] = {
+            "token": token, "symbol": str(c.get("tsym", "")), "strike": strike, "type": optt,
+        }
+    # Same {"strike", "ce", "pe"} row shape as InstrumentMaster.get_option_chain()
+    # (Angel One) — downstream consumers of chain_map don't need to care which
+    # broker built it.
+    chain = sorted((r for r in by_strike.values() if "ce" in r and "pe" in r), key=lambda r: r["strike"])
+    if not chain:
+        raise RuntimeError("Zebu option chain had no matched CE/PE pairs")
+
+    atm_row  = min(chain, key=lambda r: abs(r["strike"] - ltp))
+    ce_token = atm_row["ce"]["token"]
+    pe_token = atm_row["pe"]["token"]
+    log.info(f"🎯 ATM Tokens (Zebu) → CE: {ce_token} PE: {pe_token}")
+
+    chain_map     = chain
+    signal_engine = SignalEngine(ce_token, pe_token, market_state)
+    start_zebu_websocket(ce_token, pe_token, nifty_token, market_state)
+    return True
+
+
 # ──────────────────────────────────────────────
 # Lifespan (runs once on startup)
 # ──────────────────────────────────────────────
@@ -366,49 +423,59 @@ async def lifespan(app: FastAPI):
         log.warning(f"⚠️ Futures OI baseline fetch failed: {_fe}")
 
     # 📈 Get NIFTY LTP, build option chain, start the signal engine + websocket.
-    # All of this needs a live broker session — non-fatal, same reasoning as
-    # above: no session at boot must degrade the options/signal features,
+    # Tries Zebu first when it's the broker-gate primary (2026-12-10 — see
+    # agent-artifacts/context/data-layer.md), falling back to Angel One —
+    # same non-fatal reasoning as above: neither broker being available must
     # not take down the whole app. signal_engine/chain_map stay at their
     # module-level defaults (None/[]) on failure; signal_loop already
     # tolerates signal_engine being None.
+    zebu_started = False
     try:
-        if smart is None:
-            raise RuntimeError("no SmartAPI session")
+        from providers.registry import get_primary_name
+        if get_primary_name() == "zebu":
+            zebu_started = _start_zebu_signal_engine()
+    except Exception as zebu_boot_err:
+        log.warning(f"⚠️ Zebu signal engine startup failed: {zebu_boot_err} — falling back to Angel One")
 
-        ltp_data = smart.ltpData("NSE", "NIFTY", SPOT_TOKEN)
-        ltp = ltp_data["data"]["ltp"]
+    if not zebu_started:
+        try:
+            if smart is None:
+                raise RuntimeError("no SmartAPI session")
 
-        log.info(f"📊 NIFTY LTP: {ltp}")
+            ltp_data = smart.ltpData("NSE", "NIFTY", SPOT_TOKEN)
+            ltp = ltp_data["data"]["ltp"]
 
-        # 📊 Build option chain (ATM ± range)
-        chain = im.get_option_chain(ltp, range_size=5)
+            log.info(f"📊 NIFTY LTP: {ltp}")
 
-        chain_map = chain
-        # 🎯 Extract ATM tokens (for signal engine only)
-        ce_token, pe_token = im.get_atm_tokens(smart)
+            # 📊 Build option chain (ATM ± range)
+            chain = im.get_option_chain(ltp, range_size=5)
 
-        log.info(f"🎯 ATM Tokens → CE: {ce_token} PE: {pe_token}")
+            chain_map = chain
+            # 🎯 Extract ATM tokens (for signal engine only)
+            ce_token, pe_token = im.get_atm_tokens(smart)
 
-        # 📡 Build token list for WebSocket (FULL CHAIN)
-        tokens = []
-        for row in chain:
-            tokens.append(str(row["ce"]["token"]))
-            tokens.append(str(row["pe"]["token"]))
+            log.info(f"🎯 ATM Tokens → CE: {ce_token} PE: {pe_token}")
 
-        log.info(f"📡 Subscribing {len(tokens)} tokens")
+            # 📡 Build token list for WebSocket (FULL CHAIN)
+            tokens = []
+            for row in chain:
+                tokens.append(str(row["ce"]["token"]))
+                tokens.append(str(row["pe"]["token"]))
 
-        # 🧠 Initialize signal engine (ATM focused)
-        signal_engine = SignalEngine(ce_token, pe_token, market_state)
+            log.info(f"📡 Subscribing {len(tokens)} tokens")
 
-        # ──────────────────────────────────────────
-        # 📡 Start WebSocket (non-blocking thread)
-        # ──────────────────────────────────────────
-        def run_ws():
-            start_websocket(smart, tokens, market_state)
+            # 🧠 Initialize signal engine (ATM focused)
+            signal_engine = SignalEngine(ce_token, pe_token, market_state)
 
-        threading.Thread(target=run_ws, daemon=True).start()
-    except Exception as boot_err:
-        log.warning(f"⚠️ Signal engine / websocket startup skipped (no broker session): {boot_err}")
+            # ──────────────────────────────────────────
+            # 📡 Start WebSocket (non-blocking thread)
+            # ──────────────────────────────────────────
+            def run_ws():
+                start_websocket(smart, tokens, market_state)
+
+            threading.Thread(target=run_ws, daemon=True).start()
+        except Exception as boot_err:
+            log.warning(f"⚠️ Signal engine / websocket startup skipped (no broker session): {boot_err}")
 
     # ──────────────────────────────────────────
     # 🔁 Background signal loop
@@ -610,12 +677,55 @@ def zebu_oauth_callback(code: str = "", stat: str = ""):
         return HTMLResponse("<h3>Zebu login failed — no authorization code received.</h3>", status_code=400)
     try:
         tok = exchange_code_for_token(code)
-        persist_token(tok["access_token"], tok["refresh_token"], tok.get("expires_in", 3600))
+        persist_token(tok["access_token"], tok["refresh_token"], tok.get("expires_in", 3600), tok.get("uid"))
         log.info("[Zebu] OAuth login successful — token persisted")
         return HTMLResponse("<h3>✅ Zebu connected. You can close this tab.</h3>")
     except Exception as e:
         log.error(f"[Zebu] OAuth callback failed: {e}")
         return HTMLResponse(f"<h3>Zebu login failed: {e}</h3>", status_code=502)
+
+
+# ──────────────────────────────────────────────
+# Broker gate — switch the primary MarketDataProvider (Zebu/Angel One) at
+# runtime, no restart needed. Backs public/mgmt/broker-gate.html.
+# See agent-artifacts/context/data-layer.md (2026-12-10).
+# ──────────────────────────────────────────────
+@app.get("/broker-gate")
+def broker_gate_status():
+    from providers.registry import get_primary_name
+    from config.zebu_credentials import zebu_configured, load_persisted_token
+
+    primary = get_primary_name()
+    zebu_tok = None
+    try:
+        zebu_tok = load_persisted_token()
+    except Exception:
+        pass
+
+    return {
+        "primary":   primary,
+        "secondary": "angelone" if primary == "zebu" else "zebu",
+        "zebu": {
+            "configured":  zebu_configured(),
+            "token_saved": bool(zebu_tok),
+        },
+        "angelone": {
+            "session_active": smart is not None,
+        },
+    }
+
+
+@app.post("/broker-gate")
+async def broker_gate_set(request: Request):
+    from providers.registry import set_primary_provider
+    body = await request.json()
+    primary = str(body.get("primary", "")).strip().lower()
+    try:
+        set_primary_provider(primary)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    log.info(f"[broker-gate] primary provider switched to {primary} via admin UI")
+    return {"primary": primary}
 
 
 @app.get("/signal")
@@ -8163,43 +8273,35 @@ _orb_manual_symbols:   set  = set()  # (symbol, side, user_id) added via manual 
 _orb_rescan_cooldown:  dict = {}     # user_id → epoch of last auto-rescan (5-min cooldown)
 
 
-def _orb_raw_quotes(smart_s, tokens: list, exchange: str = "NSE") -> dict:
-    """Batch FULL market quote → {token_str: {ltp, high, low, vwap, buy_pct, sell_pct}}."""
-    import time as _t
-    if not smart_s or not tokens:
+def _orb_raw_quotes(tokens: list, exchange: str = "NSE") -> dict:
+    """Batch FULL market quote → {token_str: {ltp, high, low, vwap, buy_pct, sell_pct}}.
+
+    Goes through get_provider() (Zebu/Angel One fallback — see
+    agent-artifacts/context/data-layer.md, 2026-12-10 entry) rather than a raw
+    SmartAPI session, so ORB scanning survives an Angel One outage the same
+    way the rest of the app's quote-dependent pages already do."""
+    if not tokens:
         return {}
     result = {}
-    for i in range(0, len(tokens), 50):
-        if i:
-            _t.sleep(0.15)
-        batch = tokens[i : i + 50]
-        try:
-            resp = smart_s.getMarketData("FULL", {exchange: batch})
-            for item in (resp or {}).get("data", {}).get("fetched") or []:
-                tok = str(item.get("symbolToken", ""))
-                ltp = float(item.get("ltp") or 0)
-                if not ltp:
-                    continue
-                bq    = int(item.get("totBuyQuan") or 0)
-                sq    = int(item.get("totSellQuan") or 0)
-                total = bq + sq
-                chg = round(float(item.get("percentChange") or 0), 2)
-                result[tok] = {
-                    "ltp":        round(ltp, 2),
-                    "high":       round(float(item.get("high")              or 0), 2),
-                    "low":        round(float(item.get("low")               or 0), 2),
-                    "vwap":       round(float(item.get("averageTradePrice") or 0), 2) or None,
-                    "buy_pct":    round(bq / total * 100, 1) if total else 0.0,
-                    "sell_pct":   round(sq / total * 100, 1) if total else 0.0,
-                    "change_pct": chg,
-                    "volume":     int(item.get("tradeVolume") or 0),
-                }
-                _orb_ltp_cache[tok] = round(ltp, 2)
-                _orb_chg_cache[tok] = chg
-                _orb_dom_cache[tok] = {"buy_pct": result[tok]["buy_pct"],
-                                       "sell_pct": result[tok]["sell_pct"]}
-        except Exception as e:
-            log.warning(f"[ORB-SIM] quote batch {i}: {e}")
+    try:
+        snaps = get_provider().get_market_data(tokens, exchange)
+        for snap in snaps:
+            tok = str(snap.token)
+            result[tok] = {
+                "ltp":        snap.ltp,
+                "high":       snap.high,
+                "low":        snap.low,
+                "vwap":       snap.vwap or None,
+                "buy_pct":    snap.buy_pct,
+                "sell_pct":   snap.sell_pct,
+                "change_pct": snap.pct_change,
+                "volume":     snap.volume,
+            }
+            _orb_ltp_cache[tok] = snap.ltp
+            _orb_chg_cache[tok] = snap.pct_change
+            _orb_dom_cache[tok] = {"buy_pct": snap.buy_pct, "sell_pct": snap.sell_pct}
+    except Exception as e:
+        log.warning(f"[ORB-SIM] quote fetch failed: {e}")
     return result
 
 
@@ -8217,10 +8319,10 @@ def _orb_capture_sync(today: str, manual: bool = False, now_ist=None,
     Manual candidates never expire via WINDOW_CLOSED."""
     label = "manual scan" if manual else "capture"
     log.info(f"[ORB-SIM] {label} starting for {today}")
+    # smart_s is only needed for the Angel-One-specific 1-min candle correction
+    # below (bench_high/bench_low) — quotes themselves go through get_provider()
+    # (Zebu/Angel One fallback), so a missing session no longer aborts capture.
     smart_s = _get_smart()
-    if not smart_s:
-        log.error(f"[ORB-SIM] {label} aborted — no SmartAPI session")
-        return
 
     conn     = get_conn()
     if manual:
@@ -8279,7 +8381,7 @@ def _orb_capture_sync(today: str, manual: bool = False, now_ist=None,
         log.error("[ORB-SIM] no stocks in any session universe")
         return
 
-    quotes = _orb_raw_quotes(smart_s, union_tokens)
+    quotes = _orb_raw_quotes(union_tokens)
 
     # Symbols already TRIGGERED today keep their trades and are never re-listed
     conn_ex = get_conn()
@@ -8478,12 +8580,7 @@ def _orb_trigger_poll_sync(today: str, now_ist):
         conn.close()
         return
 
-    smart_s = _get_smart()
-    if not smart_s:
-        conn.close()
-        return
-
-    quotes = _orb_raw_quotes(smart_s, list({c["token"] for c in active_waiting}))
+    quotes = _orb_raw_quotes(list({c["token"] for c in active_waiting}))
 
     culled_sessions: set = set()
 
@@ -8651,9 +8748,7 @@ def _orb_outcome_poll_sync(today: str, now_ist):
     open_toks = sorted({sym_to_token[t["symbol"]]
                         for t in open_trades if t["symbol"] in sym_to_token})
     if open_toks:
-        smart_s = _get_smart()
-        if smart_s:
-            _orb_raw_quotes(smart_s, open_toks)   # side-effect: updates _orb_ltp_cache
+        _orb_raw_quotes(open_toks)   # side-effect: updates _orb_ltp_cache
 
     sess_settings = {}
     for trade in open_trades:
@@ -8810,8 +8905,7 @@ def _orb_eod_sync(today: str):
     sym_to_token  = {c["symbol"]: c["token"] for c in orb_get_candidates(conn, today)}
     tokens_needed = list({sym_to_token[t["symbol"]] for t in open_trades
                           if t["symbol"] in sym_to_token})
-    smart_s = _get_smart()
-    quotes  = _orb_raw_quotes(smart_s, tokens_needed) if smart_s and tokens_needed else {}
+    quotes  = _orb_raw_quotes(tokens_needed) if tokens_needed else {}
 
     for trade in open_trades:
         tok = sym_to_token.get(trade["symbol"])
@@ -9041,8 +9135,7 @@ async def simulator_state(request: Request, date: str = "", tf: str = "", uni: s
                 # FULL quotes first (dominance + volume), LTP mode second — LTP-mode
                 # values must land in _orb_ltp_cache last, as the outcome poll reads it.
                 def _fetch_open_quotes():
-                    smart_s = _get_smart()
-                    full = _orb_raw_quotes(smart_s, open_toks) if smart_s else {}
+                    full = _orb_raw_quotes(open_toks)
                     try:
                         ltps = get_provider().get_ltp(open_toks, "NSE")
                     except Exception:
@@ -9200,9 +9293,8 @@ async def simulator_square_off(body: _OrbSquareOffBody, request: Request):
             sym_map = {c["symbol"]: c["token"] for c in orb_get_candidates(conn, trade["date"])}
             conn.close()
             tok     = sym_map.get(trade["symbol"])
-            smart_s = _get_smart()
-            if smart_s and tok:
-                q = _orb_raw_quotes(smart_s, [tok]).get(tok)
+            if tok:
+                q = _orb_raw_quotes([tok]).get(tok)
                 exit_price = q["ltp"] if q else None
 
         if exit_price is None:

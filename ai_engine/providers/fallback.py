@@ -20,6 +20,11 @@ class FallbackProvider(MarketDataProvider):
         self._primary = primary
         self._secondary = secondary
 
+    def swap_primary(self) -> None:
+        """Flip which provider is tried first — used by the broker-gate switch
+        to change the active provider at runtime, with no restart needed."""
+        self._primary, self._secondary = self._secondary, self._primary
+
     def _safe(self, fn, label, *a, **kw):
         try:
             return fn(*a, **kw)
