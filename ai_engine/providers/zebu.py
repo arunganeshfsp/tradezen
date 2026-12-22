@@ -186,9 +186,12 @@ class ZebuProvider(MarketDataProvider):
         if not results:
             log.warning("[Zebu] SearchScrip NSE/NIFTY returned nothing")
             return None
+        # Exact tsym match only — matching on instname (UNDIND/INDEX) alone was too
+        # loose and matched sibling indices first (e.g. "NIFTY NEXT 50", which is
+        # also UNDIND), resolving the wrong token ahead of the real "NIFTY 50" row.
         for r in results:
             tsym = str(r.get("tsym", "")).upper()
-            if r.get("instname") in ("UNDIND", "INDEX") or tsym in ("NIFTY 50", "NIFTY-INDEX", "NIFTY INDEX", "NIFTY"):
+            if tsym in ("NIFTY 50", "NIFTY-INDEX", "NIFTY INDEX", "NIFTY"):
                 self._nifty_index_token = str(r.get("token"))
                 log.info(f"[Zebu] NIFTY index token resolved: {self._nifty_index_token} (tsym={tsym})")
                 return self._nifty_index_token

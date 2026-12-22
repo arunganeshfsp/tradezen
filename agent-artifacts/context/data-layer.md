@@ -61,6 +61,16 @@
 
 **Known caveat:** This doesn't fix Angel One reachability itself — `margincalculator.angelbroking.com` and `apiconnect.angelbroking.com` are still unreachable from this droplet as of this writing, so the instrument master stays on stale/cached data and the Angel-One-path SmartAPI login keeps failing every restart (now within ~7s instead of blocking anything). If Angel One connectivity is ever restored, this fix is a no-op (the executor call just returns quickly instead of timing out).
 
+## 2026-12-22 — Fixed: Zebu NIFTY index resolved to the wrong index (NIFTY NEXT 50, not NIFTY 50)
+
+**Why:** AI Signal Engine (`trade_flow.html`/`ai_signal.html`/`fno_signal.html`) was down on both brokers — confirmed live via `pm2 logs`: `[Zebu] NIFTY index token resolved: 26013 (tsym=NIFTY NEXT 50)`, then `GetOptionChain failed: Invalid Trading Symbol NIFTY` (Zebu's `GetOptionChain` needs the real NIFTY 50 underlying, not "NIFTY NEXT 50"), so `_start_zebu_signal_engine()` throws and falls back to Angel One — which is also unreachable right now (see the two entries above), so the whole engine stayed down.
+
+**Root cause:** `ZebuProvider.nifty_index_token()` in `providers/zebu.py` matched `r.get("instname") in ("UNDIND", "INDEX") or tsym in (...)` — the `instname` half of that `or` is too loose: sibling indices like "NIFTY NEXT 50", "NIFTY BANK", etc. are *also* `UNDIND`/`INDEX` rows in Zebu's `SearchScrip("NSE", "NIFTY")` results, and whichever one comes first in the response wins. The exact-`tsym` list (`"NIFTY 50"`, `"NIFTY-INDEX"`, `"NIFTY INDEX"`, `"NIFTY"`) was already correct and sufficient on its own.
+
+**What changed:** Removed the `instname`-based branch — the match is now exact-`tsym` only.
+
+**Known caveat:** Still unverified live whether Zebu's actual `tsym` for the real NIFTY 50 row is exactly one of the four strings matched (per the original 2026-12-10 entry below, this whole function was a best-guess from Noren-platform convention, not a confirmed live response). If it still can't resolve, the existing `log.warning(f"... could not identify NIFTY index row among candidates: {results}")` fallback will print every candidate row Zebu actually returned — check that log line next if this recurs.
+
 ## 2026-12-22 — Zebu quote fetches parallelized (was ~3 min to populate after restart, Angel One was instant)
 
 **Why:** With Zebu now working as primary, the user noticed it took ~3 minutes after a restart for the ORB simulator to show candidates, vs. instant with Angel One. `_orb_capture_sync()` in `main.py` already deduplicates tokens across sessions before quoting (`union_tokens` = union of every session's pool, one `_orb_raw_quotes()` call per cycle) — so the slowdown wasn't redundant calls, it was the quote fetch itself: Angel One's `getMarketData("FULL", ...)` batches up to 50 tokens per HTTP call (`providers/angel_one.py` `_BATCH_SIZE=50`), while Zebu's `GetQuotes` has no batch/multi-token variant — `ZebuProvider.get_market_data()`/`get_ltp()` were doing one sequential HTTP POST per token, so a ~200-240 token universe meant 200-240 sequential round trips.
