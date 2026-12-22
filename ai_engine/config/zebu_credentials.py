@@ -57,7 +57,11 @@ def refresh_access_token(refresh_token: str) -> dict:
 
 def persist_token(access_token: str, refresh_token: str, expires_in: str | int, uid: str | None = None) -> None:
     from storage.sqlite_store import get_conn, zebu_token_set
-    expires_at = str(int(time.time()) + int(expires_in))
+    expires_in = int(expires_in)
+    # Zebu's "expires_in" field is actually an absolute epoch timestamp (confirmed from a
+    # live response: it decoded to a date ~2 months out, not a short-lived duration). Treat
+    # any value already in epoch-timestamp range as absolute instead of adding it to "now".
+    expires_at = str(expires_in if expires_in > 10_000_000 else int(time.time()) + expires_in)
     conn = get_conn()
     zebu_token_set(conn, access_token, refresh_token, expires_at, uid)
     conn.close()
@@ -94,9 +98,9 @@ def get_access_token() -> str | None:
         try:
             refreshed  = refresh_access_token(tok["refresh_token"])
             expires_in = int(refreshed.get("expires_in", 3600))
-            persist_token(refreshed["access_token"], tok["refresh_token"], expires_in)
+            persist_token(refreshed["access_token"], tok["refresh_token"], expires_in, tok.get("uid"))
             _cached_tok["access_token"] = refreshed["access_token"]
-            _cached_tok["expires_at"]   = now + expires_in
+            _cached_tok["expires_at"]   = float(expires_in if expires_in > 10_000_000 else now + expires_in)
             return refreshed["access_token"]
         except Exception as e:
             import logging

@@ -106,9 +106,11 @@ class ZebuProvider(MarketDataProvider):
                 for ln in lines:
                     sep = "," if "," in ln else "|"
                     parts = ln.split(sep)
-                    if len(parts) < 2 or not parts[1].strip().isdigit():
+                    if len(parts) < 5 or not parts[1].strip().isdigit():
                         continue  # header row or malformed line
-                    symbol, token = parts[0].strip(), parts[1].strip()
+                    # Columns: Exchange,Token,LotSize,Symbol,TradingSymbol,Instrument,TickSize
+                    # TradingSymbol (index 4) is what matches Angel One's SYMBOL-EQ convention.
+                    token, symbol = parts[1].strip(), parts[4].strip()
                     mapping[symbol] = token
             except Exception as e:
                 log.warning(f"[Zebu] master file parse failed for {exchange}: {e}")
