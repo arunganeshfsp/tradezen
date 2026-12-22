@@ -237,9 +237,12 @@ async def lifespan(app: FastAPI):
 
     # 📊 Load instruments (uses global im so endpoints can call it too) — non-fatal,
     # same reasoning as SmartAPI above: a stale/missing cache + unreachable Angel One
-    # download must not take the whole site down.
+    # download must not take the whole site down. requests' own `timeout=` doesn't
+    # bound DNS resolution, only connect+read — when Angel One's host is unreachable
+    # at the network level (not just slow), this has been seen to block startup for
+    # ~3 minutes despite the 60s requests timeout. Wrap with a hard wall-clock cap.
     try:
-        im.load()
+        await asyncio.wait_for(asyncio.get_event_loop().run_in_executor(None, im.load), timeout=10)
     except Exception as im_err:
         log.warning(f"⚠️ Instrument master load failed: {im_err} — continuing with empty/stale instrument data")
 
@@ -574,7 +577,7 @@ async def lifespan(app: FastAPI):
             # ── Instrument master ──────────────────────────────────────────────
             try:
                 log.info("🔄 Refreshing instrument master (daily pre-market)...")
-                im.reload()
+                await asyncio.wait_for(asyncio.get_event_loop().run_in_executor(None, im.reload), timeout=10)
                 log.info(f"✅ Instrument master refreshed — {len(im.data)} NIFTY options loaded")
             except Exception as _ire:
                 log.error(f"❌ Instrument master refresh failed: {_ire}")
