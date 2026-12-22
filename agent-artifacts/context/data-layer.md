@@ -51,6 +51,14 @@
 
 **Known caveat:** `providers/zebu.py`'s `_MASTER_DIR = os.path.join("data", "zebu_masters")` is a relative path (depends on process CWD, not file location) — happened to resolve correctly in production (`ai_engine/data/zebu_masters/`) but is fragile if the process is ever launched from a different working directory.
 
+## 2026-12-22 — Zebu quote fetches parallelized (was ~3 min to populate after restart, Angel One was instant)
+
+**Why:** With Zebu now working as primary, the user noticed it took ~3 minutes after a restart for the ORB simulator to show candidates, vs. instant with Angel One. `_orb_capture_sync()` in `main.py` already deduplicates tokens across sessions before quoting (`union_tokens` = union of every session's pool, one `_orb_raw_quotes()` call per cycle) — so the slowdown wasn't redundant calls, it was the quote fetch itself: Angel One's `getMarketData("FULL", ...)` batches up to 50 tokens per HTTP call (`providers/angel_one.py` `_BATCH_SIZE=50`), while Zebu's `GetQuotes` has no batch/multi-token variant — `ZebuProvider.get_market_data()`/`get_ltp()` were doing one sequential HTTP POST per token, so a ~200-240 token universe meant 200-240 sequential round trips.
+
+**What changed:** `providers/zebu.py` — `get_market_data()` and `get_ltp()` now fetch all tokens concurrently via a `ThreadPoolExecutor(max_workers=_QUOTE_WORKERS)` (10 workers) instead of a sequential `for` loop. Per-token logic (symbol lookup, HTTP call, parsing, per-call try/except) is unchanged, just moved into an inner `_fetch()` closure run across the pool.
+
+**Known caveat:** `_QUOTE_WORKERS=10` is a guess, not a measured safe concurrency limit — Zebu/Noren doesn't publish a documented rate limit for `GetQuotes`. If quotes start intermittently failing under load (watch for new `[Zebu] get_market_data {tok}: ...` warnings that weren't there before), lower this constant before assuming it's a token/session problem.
+
 ## 2026-12-10 — Broker Gate: switch the primary provider at runtime, no restart
 
 **Why:** `MARKET_DATA_PROVIDER` (the 2026-12-07 env var) only takes effect at process start — switching brokers meant SSH in, edit `.env`, restart. User asked for a UI control to change it "whenever we need."

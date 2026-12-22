@@ -23,6 +23,7 @@ import zipfile
 import logging
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -36,6 +37,10 @@ log = logging.getLogger(__name__)
 _HTTP_TIMEOUT = 12
 _MASTER_DIR   = os.path.join("data", "zebu_masters")
 _ANGEL_MASTER = os.path.join("data", "instrument_master.json")
+# GetQuotes has no batch/multi-token variant, so a whole-universe scan is one
+# HTTP call per token — this bounds how many run concurrently. Zebu's actual
+# rate limit isn't documented; 10 is a conservative guess, not a measured value.
+_QUOTE_WORKERS = 10
 
 _INTERVAL_MIN = {
     "ONE_MINUTE": "1", "THREE_MINUTE": "3", "FIVE_MINUTE": "5",
@@ -248,11 +253,11 @@ class ZebuProvider(MarketDataProvider):
         headers = self._headers()
         if not headers:
             return {}
-        out: dict[str, float] = {}
-        for tok in tokens:
+
+        def _fetch(tok: str) -> tuple[str, float] | None:
             ztok = self._zebu_token(tok, exchange)
             if not ztok:
-                continue
+                return None
             try:
                 resp = requests.post(
                     f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
@@ -261,20 +266,27 @@ class ZebuProvider(MarketDataProvider):
                 )
                 data = resp.json()
                 if data.get("stat") == "Ok" and data.get("lp") is not None:
-                    out[str(tok)] = round(float(data["lp"]), 2)
+                    return str(tok), round(float(data["lp"]), 2)
             except Exception as e:
                 log.warning(f"[Zebu] get_ltp {tok}: {e}")
+            return None
+
+        out: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=_QUOTE_WORKERS) as pool:
+            for result in pool.map(_fetch, tokens):
+                if result:
+                    out[result[0]] = result[1]
         return out
 
     def get_market_data(self, tokens: list[str], exchange: str = "NSE") -> list[MarketSnapshot]:
         headers = self._headers()
         if not headers:
             return []
-        out: list[MarketSnapshot] = []
-        for tok in tokens:
+
+        def _fetch(tok: str) -> MarketSnapshot | None:
             ztok = self._zebu_token(tok, exchange)
             if not ztok:
-                continue
+                return None
             try:
                 resp = requests.post(
                     f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
@@ -283,14 +295,14 @@ class ZebuProvider(MarketDataProvider):
                 )
                 d = resp.json()
                 if d.get("stat") != "Ok" or d.get("lp") is None:
-                    continue
+                    return None
                 # 5-level depth sum — closer to Angel One's exchange-wide total
                 # buy/sell quantity than top-of-book alone, though still not
                 # identical (tbq/tsq cover the full book; GetQuotes caps at L5).
                 bq = sum(int(float(d.get(f"bq{i}") or 0)) for i in range(1, 6))
                 sq = sum(int(float(d.get(f"sq{i}") or 0)) for i in range(1, 6))
                 total = bq + sq
-                out.append(MarketSnapshot(
+                return MarketSnapshot(
                     token    = str(tok),
                     ltp      = round(float(d["lp"]), 2),
                     open     = round(float(d.get("o") or 0), 2),
@@ -302,10 +314,13 @@ class ZebuProvider(MarketDataProvider):
                     buy_pct  = round(bq / total * 100, 1) if total else 0.0,
                     sell_pct = round(sq / total * 100, 1) if total else 0.0,
                     vwap     = round(float(d.get("ap") or 0), 2),
-                ))
+                )
             except Exception as e:
                 log.warning(f"[Zebu] get_market_data {tok}: {e}")
-        return out
+            return None
+
+        with ThreadPoolExecutor(max_workers=_QUOTE_WORKERS) as pool:
+            return [s for s in pool.map(_fetch, tokens) if s is not None]
 
     def get_candles(
         self, token: str, exchange: str, interval: str, from_dt: str, to_dt: str,
