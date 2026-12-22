@@ -29,7 +29,7 @@ import pandas as pd
 import requests
 
 from .base import MarketDataProvider, MarketSnapshot
-from config.zebu_credentials import ZEBU_BASE_URL, get_access_token
+from config.zebu_credentials import ZEBU_BASE_URL, get_access_token, get_uid
 
 log = logging.getLogger(__name__)
 
@@ -155,7 +155,7 @@ class ZebuProvider(MarketDataProvider):
         try:
             resp = requests.post(
                 f"{ZEBU_BASE_URL}/NorenWClientAPI/SearchScrip",
-                data=f'jData={{"uid": "", "exch": "{exchange}", "stext": "{urllib.parse.quote_plus(text)}"}}',
+                data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", "stext": "{urllib.parse.quote_plus(text)}"}}',
                 headers=headers, timeout=_HTTP_TIMEOUT,
             )
             d = resp.json()
@@ -205,7 +205,7 @@ class ZebuProvider(MarketDataProvider):
         try:
             resp = requests.post(
                 f"{ZEBU_BASE_URL}/NorenWClientAPI/GetOptionChain",
-                data=f'jData={{"uid": "", "exch": "{exchange}", '
+                data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", '
                      f'"tsym": "{urllib.parse.quote_plus(tradingsymbol)}", '
                      f'"strprc": "{strike_price}", "cnt": "{count}"}}',
                 headers=headers, timeout=_HTTP_TIMEOUT,
@@ -232,7 +232,7 @@ class ZebuProvider(MarketDataProvider):
         try:
             resp = requests.post(
                 f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
-                data=f'jData={{"uid": "", "exch": "{exchange}", "token": "{zebu_token}"}}',
+                data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", "token": "{zebu_token}"}}',
                 headers=headers, timeout=_HTTP_TIMEOUT,
             )
             d = resp.json()
@@ -256,7 +256,7 @@ class ZebuProvider(MarketDataProvider):
             try:
                 resp = requests.post(
                     f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
-                    data=f'jData={{"uid": "", "exch": "{exchange}", "token": "{ztok}"}}',
+                    data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", "token": "{ztok}"}}',
                     headers=headers, timeout=_HTTP_TIMEOUT,
                 )
                 data = resp.json()
@@ -278,7 +278,7 @@ class ZebuProvider(MarketDataProvider):
             try:
                 resp = requests.post(
                     f"{ZEBU_BASE_URL}/NorenWClientAPI/GetQuotes",
-                    data=f'jData={{"uid": "", "exch": "{exchange}", "token": "{ztok}"}}',
+                    data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", "token": "{ztok}"}}',
                     headers=headers, timeout=_HTTP_TIMEOUT,
                 )
                 d = resp.json()
@@ -337,7 +337,7 @@ class ZebuProvider(MarketDataProvider):
             intrv = _INTERVAL_MIN.get(interval, "1")
             resp = requests.post(
                 f"{ZEBU_BASE_URL}/NorenWClientAPI/TPSeries",
-                data=f'jData={{"uid": "", "exch": "{exchange}", "token": "{ztok}", '
+                data=f'jData={{"uid": "{get_uid() or ""}", "exch": "{exchange}", "token": "{ztok}", '
                      f'"st": "{_ist_to_epoch(from_dt)}", "et": "{_ist_to_epoch(to_dt)}", "intrv": "{intrv}"}}',
                 headers=headers, timeout=_HTTP_TIMEOUT,
             )
