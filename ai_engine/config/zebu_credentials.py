@@ -43,14 +43,24 @@ def exchange_code_for_token(code: str) -> dict:
 
 
 def refresh_access_token(refresh_token: str) -> dict:
-    """Raises on failure (stat != 'Ok'). Zebu does not return a new refresh_token here."""
+    """Raises on failure (stat != 'Ok'). Zebu does not return a new refresh_token here.
+    checksum mirrors exchange_code_for_token's pattern (sha256 of client_id+secret+value) —
+    unverified against live docs, since this endpoint's exact signature isn't published; a
+    live call without it came back as a non-JSON response (empty body or error page), which
+    a missing required checksum would explain. If this guess is also wrong, the diagnostic
+    below logs the raw response instead of just a JSON-decode error, so it's fixable from
+    real data instead of another guess."""
+    checksum = hashlib.sha256(f"{ZEBU_CLIENT_ID}{ZEBU_SECRET_KEY}{refresh_token}".encode()).hexdigest()
     resp = requests.post(
         f"{ZEBU_BASE_URL}/NorenWClientAPI/RefreshToken",
-        data=f'jData={{"refresh_token": "{refresh_token}"}}',
+        data=f'jData={{"refresh_token": "{refresh_token}", "checksum": "{checksum}"}}',
         headers={"Content-Type": "text/plain"},
         timeout=15,
     )
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        raise Exception(f"RefreshToken returned non-JSON (status {resp.status_code}): {resp.text[:300]!r}")
     if data.get("stat") != "Ok":
         raise Exception(f"Zebu token refresh failed: {data.get('emsg', data)}")
     return data
