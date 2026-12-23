@@ -1,6 +1,7 @@
 import os
 import hashlib
 import time
+import logging
 import threading
 import requests
 from dotenv import load_dotenv
@@ -103,9 +104,34 @@ def get_access_token() -> str | None:
             _cached_tok["expires_at"]   = float(expires_in if expires_in > 10_000_000 else now + expires_in)
             return refreshed["access_token"]
         except Exception as e:
-            import logging
             logging.getLogger(__name__).warning(f"[Zebu] token refresh failed: {e}")
             return None
+
+
+def force_refresh_access_token() -> bool:
+    """Refreshes unconditionally, ignoring the locally cached/persisted
+    expires_at — Zebu's own "expires_in" field decodes to ~2 months out, far
+    longer than the real server-side session life (session appears to reset
+    daily), so get_access_token()'s expiry check alone never catches a dead
+    session until a live call fails. Call this on every boot and once daily
+    before market open so a stale session gets renewed automatically instead
+    of silently producing empty quotes. Returns False if no token has ever
+    been issued yet, or the refresh_token itself no longer works — in either
+    case a manual /zebu/oauth/login visit is needed."""
+    tok = load_persisted_token()
+    if not tok:
+        return False
+    try:
+        refreshed  = refresh_access_token(tok["refresh_token"])
+        expires_in = int(refreshed.get("expires_in", 3600))
+        persist_token(refreshed["access_token"], tok["refresh_token"], expires_in, tok.get("uid"))
+        with _token_lock:
+            _cached_tok["access_token"] = refreshed["access_token"]
+            _cached_tok["expires_at"]   = float(expires_in if expires_in > 10_000_000 else time.time() + expires_in)
+        return True
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"[Zebu] forced token refresh failed: {e}")
+        return False
 
 
 def get_uid() -> str | None:

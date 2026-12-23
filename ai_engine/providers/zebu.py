@@ -221,6 +221,11 @@ class ZebuProvider(MarketDataProvider):
             d = resp.json()
             if isinstance(d, dict) and d.get("stat") != "Ok":
                 log.warning(f"[Zebu] GetOptionChain failed: {d}")
+                # Diagnostic: the bare underlying name (e.g. "NIFTY") isn't a real NFO
+                # trading symbol — dump SearchScrip's actual contract rows so the real
+                # tsym convention can be read off live data instead of guessed again.
+                candidates = self.search_scrip(exchange, tradingsymbol)
+                log.warning(f"[Zebu] GetOptionChain diagnostic — SearchScrip {exchange}/{tradingsymbol} candidates: {candidates[:15]}")
                 return []
             values = d.get("values", []) if isinstance(d, dict) else d
             log.debug(f"[Zebu] GetOptionChain raw response: {values}")

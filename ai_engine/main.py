@@ -432,6 +432,21 @@ async def lifespan(app: FastAPI):
     # not take down the whole app. signal_engine/chain_map stay at their
     # module-level defaults (None/[]) on failure; signal_loop already
     # tolerates signal_engine being None.
+    # 🔁 Force a Zebu token refresh on every boot — see config/zebu_credentials.py:
+    # the token's locally-tracked expiry is bogus (claims ~2 months), so a dead
+    # overnight session otherwise goes undetected until a live call fails.
+    # Refreshing here means a restart (even mid-day, e.g. after a crash) never
+    # silently runs on a stale session without at least trying to renew it first.
+    try:
+        from config.zebu_credentials import zebu_configured, force_refresh_access_token
+        if zebu_configured():
+            if force_refresh_access_token():
+                log.info("[Zebu] token refreshed at startup")
+            else:
+                log.warning("[Zebu] token refresh failed at startup — /zebu/oauth/login may be needed")
+    except Exception as _zre:
+        log.warning(f"[Zebu] startup token refresh errored: {_zre}")
+
     zebu_started = False
     try:
         from providers.registry import get_primary_name
@@ -581,6 +596,17 @@ async def lifespan(app: FastAPI):
                 log.info(f"✅ Instrument master refreshed — {len(im.data)} NIFTY options loaded")
             except Exception as _ire:
                 log.error(f"❌ Instrument master refresh failed: {_ire}")
+            # ── Zebu token — daily, in case the server stayed up across midnight
+            # without restarting (startup already covers the restart case) ─────
+            try:
+                from config.zebu_credentials import zebu_configured, force_refresh_access_token
+                if zebu_configured():
+                    if force_refresh_access_token():
+                        log.info("[Zebu] token refreshed (daily pre-market)")
+                    else:
+                        log.warning("[Zebu] daily token refresh failed — /zebu/oauth/login may be needed")
+            except Exception as _zre:
+                log.warning(f"[Zebu] daily token refresh errored: {_zre}")
             # ── Previous day OHLC — refresh with SmartAPI fallback if yfinance lags ─
             try:
                 ohlc = _yf_prev_ohlc()
