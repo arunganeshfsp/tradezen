@@ -78,6 +78,10 @@ body{background:var(--bg);color:var(--txt);font-size:13px;}
           <div class="card-title mb-2">Zebu</div>
           <div class="status-row"><span class="dot" id="zebuConfiguredDot"></span> Credentials configured</div>
           <div class="status-row"><span class="dot" id="zebuTokenDot"></span> OAuth token on file</div>
+          <div class="status-row"><span class="dot" id="zebuHealthyDot"></span> Session healthy</div>
+          <div id="zebuRelogAlert" class="alert alert-danger py-2 px-2 mt-2 d-none" style="font-size:12px;">
+            Zebu session expired and the automatic refresh failed — quotes/candidates are silently empty until you relogin below.
+          </div>
           <a href="/api/zebu/oauth/login" class="btn btn-sm btn-outline-secondary mt-2" target="_blank">Re-run Zebu login</a>
         </div>
       </div>
@@ -118,7 +122,9 @@ async function loadStatus() {
 
     setDot('zebuConfiguredDot', d.zebu?.configured);
     setDot('zebuTokenDot',      d.zebu?.token_saved);
+    setDot('zebuHealthyDot',    d.zebu?.token_saved && !d.zebu?.needs_relogin);
     setDot('angelSessionDot',   d.angelone?.session_active);
+    document.getElementById('zebuRelogAlert').classList.toggle('d-none', !d.zebu?.needs_relogin);
   } catch (e) {
     toast('Failed to load broker gate status: ' + e.message, 'danger');
   }

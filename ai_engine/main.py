@@ -438,11 +438,13 @@ async def lifespan(app: FastAPI):
     # Refreshing here means a restart (even mid-day, e.g. after a crash) never
     # silently runs on a stale session without at least trying to renew it first.
     try:
-        from config.zebu_credentials import zebu_configured, force_refresh_access_token
+        from config.zebu_credentials import zebu_configured, force_refresh_access_token, mark_session_dead, mark_session_healthy
         if zebu_configured():
             if force_refresh_access_token():
+                mark_session_healthy()
                 log.info("[Zebu] token refreshed at startup")
             else:
+                mark_session_dead()
                 log.warning("[Zebu] token refresh failed at startup — /zebu/oauth/login may be needed")
     except Exception as _zre:
         log.warning(f"[Zebu] startup token refresh errored: {_zre}")
@@ -599,11 +601,13 @@ async def lifespan(app: FastAPI):
             # ── Zebu token — daily, in case the server stayed up across midnight
             # without restarting (startup already covers the restart case) ─────
             try:
-                from config.zebu_credentials import zebu_configured, force_refresh_access_token
+                from config.zebu_credentials import zebu_configured, force_refresh_access_token, mark_session_dead, mark_session_healthy
                 if zebu_configured():
                     if force_refresh_access_token():
+                        mark_session_healthy()
                         log.info("[Zebu] token refreshed (daily pre-market)")
                     else:
+                        mark_session_dead()
                         log.warning("[Zebu] daily token refresh failed — /zebu/oauth/login may be needed")
             except Exception as _zre:
                 log.warning(f"[Zebu] daily token refresh errored: {_zre}")
@@ -701,12 +705,13 @@ def zebu_oauth_login():
 
 @app.get("/zebu/oauth/callback")
 def zebu_oauth_callback(code: str = "", stat: str = ""):
-    from config.zebu_credentials import exchange_code_for_token, persist_token
+    from config.zebu_credentials import exchange_code_for_token, persist_token, mark_session_healthy
     if not code:
         return HTMLResponse("<h3>Zebu login failed — no authorization code received.</h3>", status_code=400)
     try:
         tok = exchange_code_for_token(code)
         persist_token(tok["access_token"], tok["refresh_token"], tok.get("expires_in", 3600), tok.get("uid"))
+        mark_session_healthy()
         log.info("[Zebu] OAuth login successful — token persisted")
         return HTMLResponse("<h3>✅ Zebu connected. You can close this tab.</h3>")
     except Exception as e:
@@ -722,7 +727,7 @@ def zebu_oauth_callback(code: str = "", stat: str = ""):
 @app.get("/broker-gate")
 def broker_gate_status():
     from providers.registry import get_primary_name
-    from config.zebu_credentials import zebu_configured, load_persisted_token
+    from config.zebu_credentials import zebu_configured, load_persisted_token, needs_relogin
 
     primary = get_primary_name()
     zebu_tok = None
@@ -735,8 +740,9 @@ def broker_gate_status():
         "primary":   primary,
         "secondary": "angelone" if primary == "zebu" else "zebu",
         "zebu": {
-            "configured":  zebu_configured(),
-            "token_saved": bool(zebu_tok),
+            "configured":    zebu_configured(),
+            "token_saved":   bool(zebu_tok),
+            "needs_relogin": needs_relogin(),
         },
         "angelone": {
             "session_active": smart is not None,

@@ -44,16 +44,20 @@ def exchange_code_for_token(code: str) -> dict:
 
 def refresh_access_token(refresh_token: str) -> dict:
     """Raises on failure (stat != 'Ok'). Zebu does not return a new refresh_token here.
-    checksum mirrors exchange_code_for_token's pattern (sha256 of client_id+secret+value) —
-    unverified against live docs, since this endpoint's exact signature isn't published; a
-    live call without it came back as a non-JSON response (empty body or error page), which
-    a missing required checksum would explain. If this guess is also wrong, the diagnostic
-    below logs the raw response instead of just a JSON-decode error, so it's fixable from
-    real data instead of another guess."""
-    checksum = hashlib.sha256(f"{ZEBU_CLIENT_ID}{ZEBU_SECRET_KEY}{refresh_token}".encode()).hexdigest()
+    No checksum per the one documentation found (an unofficial third-party mirror of
+    Zebu's OAuth API docs, zebumyntapi.web.app) — its "Token Refresh" section shows only
+    {"refresh_token": ...}, no checksum field (unlike GenAcsTok, which does need one).
+    A live call added a checksum anyway as a guess when this first failed with a JSON
+    decode error; that still 404'd ("Could not find a matching route") — a routing-level
+    failure that wouldn't change based on payload content, so the checksum was never the
+    real problem and has been removed again to match the only documentation available.
+    The 404 itself is still unexplained: either this account/API tier doesn't have this
+    route provisioned, or the third-party docs are stale/wrong about the path. Needs
+    confirmation from Zebu/MYNT support rather than further guessing. The diagnostic
+    (raw status + body on a non-JSON response) stays either way."""
     resp = requests.post(
         f"{ZEBU_BASE_URL}/NorenWClientAPI/RefreshToken",
-        data=f'jData={{"refresh_token": "{refresh_token}", "checksum": "{checksum}"}}',
+        data=f'jData={{"refresh_token": "{refresh_token}"}}',
         headers={"Content-Type": "text/plain"},
         timeout=15,
     )
@@ -88,6 +92,28 @@ def load_persisted_token() -> dict | None:
 
 _token_lock  = threading.Lock()
 _cached_tok  = {"access_token": None, "expires_at": 0.0}
+
+# In-memory "does the user need to relogin right now" flag — the automatic
+# refresh (force_refresh_access_token) can't be trusted to self-heal (see
+# agent-artifacts/context/data-layer.md 2026-12-23: the documented refresh
+# endpoint 404s live, cause unconfirmed). Until that's resolved, surface
+# failures here so /broker-gate can show a clear "relogin needed" state
+# instead of the user discovering it hours later via empty candidates.
+_needs_relogin = False
+
+
+def mark_session_dead() -> None:
+    global _needs_relogin
+    _needs_relogin = True
+
+
+def mark_session_healthy() -> None:
+    global _needs_relogin
+    _needs_relogin = False
+
+
+def needs_relogin() -> bool:
+    return _needs_relogin
 
 
 def get_access_token() -> str | None:
