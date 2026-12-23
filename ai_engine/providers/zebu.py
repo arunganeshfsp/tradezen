@@ -64,6 +64,7 @@ class ZebuProvider(MarketDataProvider):
         self._angel_sym_cache: dict = {}
         self._zebu_master_cache: dict = {}   # exchange -> {symbol: token}
         self._nifty_index_token: str | None = None
+        self._nifty_future_tsym: str | None = None
         self._lock = threading.Lock()
 
     # ── Session ──────────────────────────────────────────────────────────────
@@ -197,6 +198,37 @@ class ZebuProvider(MarketDataProvider):
                 return self._nifty_index_token
         log.warning(f"[Zebu] could not identify NIFTY index row among candidates: {results}")
         return None
+
+    def nifty_near_future_tsym(self) -> str | None:
+        """GetOptionChain's `tsym` field is the trading symbol of an actual NFO
+        contract (option or future) — confirmed against the Noren-platform API
+        docs (profitmax.profitmart.in/ApiDocs, same backend as Zebu/MYNT): "Trading
+        symbol of any of the option or future. Option chain for that underlying
+        will be returned." The bare index name "NIFTY" is not a contract and
+        always 404/invalid-symbols — this is the bug behind the recurring
+        "Zebu option chain came back empty" fallback (see
+        agent-artifacts/context/data-layer.md, 2026-12-23).
+
+        Resolves the nearest-expiry NIFTY (not NIFTYFPI/NIFTYNXT50 — SearchScrip
+        "NIFTY" matches all three) FUTIDX contract and uses its tsym as the seed
+        — GetOptionChain returns the whole chain for that underlying regardless
+        of whether the seed contract itself is a future or an option."""
+        if self._nifty_future_tsym is not None:
+            return self._nifty_future_tsym
+        results = self.search_scrip("NFO", "NIFTY")
+        futs = [r for r in results if r.get("instname") == "FUTIDX" and r.get("symname") == "NIFTY"]
+        if not futs:
+            log.warning(f"[Zebu] no NIFTY FUTIDX row among NFO/NIFTY candidates: {results}")
+            return None
+        def _expiry(r):
+            try:
+                return datetime.strptime(r.get("exd", ""), "%d-%b-%Y")
+            except ValueError:
+                return datetime.max
+        nearest = min(futs, key=_expiry)
+        self._nifty_future_tsym = str(nearest.get("tsym"))
+        log.info(f"[Zebu] NIFTY near-future tsym resolved: {self._nifty_future_tsym}")
+        return self._nifty_future_tsym
 
     def get_option_chain(self, exchange: str, tradingsymbol: str, strike_price: float, count: int = 5) -> list[dict]:
         """POST /GetOptionChain — Zebu resolves the ATM±count strikes server

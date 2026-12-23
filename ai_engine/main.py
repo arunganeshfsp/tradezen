@@ -173,7 +173,11 @@ def _start_zebu_signal_engine() -> bool:
         raise RuntimeError("could not fetch NIFTY LTP from Zebu")
     log.info(f"📊 NIFTY LTP (Zebu): {ltp}")
 
-    raw_chain = zebu.get_option_chain("NFO", "NIFTY", ltp, count=5)
+    fut_tsym = zebu.nifty_near_future_tsym()
+    if not fut_tsym:
+        raise RuntimeError("could not resolve a NIFTY futures tsym to seed GetOptionChain")
+
+    raw_chain = zebu.get_option_chain("NFO", fut_tsym, ltp, count=5)
     if not raw_chain:
         raise RuntimeError("Zebu option chain came back empty")
 

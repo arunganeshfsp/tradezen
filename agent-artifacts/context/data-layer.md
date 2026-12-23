@@ -1,7 +1,7 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-23 (since Zebu's auto-refresh endpoint 404s and can't be trusted yet, added a visible "needs relogin" state to broker-gate instead of relying only on log digging)
+**Last updated:** 2026-12-23 (fixed the `GetOptionChain` "Invalid Trading Symbol" bug — `tsym` needs a real NFO contract symbol, not the bare "NIFTY" underlying name)
 
 ---
 
@@ -34,7 +34,17 @@ Given the refresh endpoint's live 404 (above) and real doubt about whether Zebu'
 
 ---
 
-Separately, still open: the `GetOptionChain` "NIFTY is Invalid Trading Symbol" bug noted below under 2026-12-22 — unrelated to this session-refresh fix, not addressed here. Live logs after this fix (04:58–05:02 relogin) confirmed it's real and reproducible even with a healthy session: `get_option_chain("NFO", "NIFTY", ltp, count=5)` always passes the bare literal `"NIFTY"` as `tsym`, but NFO has no contract trading symbol that's just the underlying name — only dated option/futures contracts. Added a diagnostic in `zebu.py`'s `get_option_chain()`: on a failed call, it now also calls `search_scrip(exchange, tradingsymbol)` and logs up to 15 raw candidate rows at WARNING (so it's visible in prod logs, unlike the pre-existing `log.debug` raw-response line which isn't). Next restart's logs should reveal Zebu's actual NFO contract-naming convention for NIFTY, which is needed to write the real fix (resolve a valid contract tsym instead of the bare underlying name) — not guessed yet, deliberately, since the previous guess here already turned out wrong once.
+## 2026-12-23 — `GetOptionChain` "NIFTY is Invalid Trading Symbol" bug fixed: `tsym` needs a real NFO contract, not the bare underlying name
+
+**Why:** `get_option_chain("NFO", "NIFTY", ltp, count=5)` always passed the literal string `"NIFTY"` as `tsym`, but NFO has no contract whose trading symbol is just the underlying name — only dated option/futures contracts. The diagnostic added earlier the same day (logging up to 15 `SearchScrip` candidate rows at WARNING on failure) confirmed this live: the candidates returned were real NFO rows (`NIFTY29DEC26F`, `NIFTYFPI29DEC26C720`, etc.) but none matched the bare `"NIFTY"` passed in. Checked the Noren-platform API docs directly (profitmax.profitmart.in/ApiDocs — same backend Zebu/MYNT runs on): `tsym` is documented as "Trading symbol of any of the option or future. Option chain for that underlying will be returned." — i.e. GetOptionChain wants *any* real contract symbol for the underlying as a seed, not the underlying's name itself.
+
+**What changed:**
+- `ai_engine/providers/zebu.py` — new `nifty_near_future_tsym()`, parallel to the existing `nifty_index_token()`. Calls `search_scrip("NFO", "NIFTY")`, filters to rows where `instname == "FUTIDX"` and `symname == "NIFTY"` (the same search also returns NIFTYFPI/NIFTYNXT50 futures, which must be excluded), picks the nearest expiry by parsing `exd` (`"DD-MON-YYYY"`), and returns that row's `tsym` (e.g. `"NIFTY29DEC26F"`). Cached per instance like `nifty_index_token()`.
+- `ai_engine/main.py` (`_start_zebu_signal_engine()`) — now calls `zebu.nifty_near_future_tsym()` and passes that as the `tsym` to `get_option_chain()` instead of the literal `"NIFTY"`; raises (non-fatal, falls back to Angel One) if that resolution fails too.
+
+**Caveats / still unverified:**
+- Not yet live-tested — needs a restart during/near market hours to confirm GetOptionChain actually returns a full CE/PE chain when seeded with the future's tsym (the Noren docs say it should, but the doc's own example pairs mismatched `tsym`/`exch` values, so treat this as "best available documentation," not confirmed first-hand).
+- The diagnostic fallback inside `get_option_chain()` (logs `SearchScrip` candidates on failure) was left in place — harmless, and useful if this guess also turns out incomplete.
 
 ---
 
