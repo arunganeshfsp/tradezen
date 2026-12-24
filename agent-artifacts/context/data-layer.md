@@ -1,7 +1,17 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/angel_one.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-24 (fixed `/zebu/oauth/callback` not updating the in-memory token cache, which caused silent all-quotes-empty after a manual relogin)
+**Last updated:** 2026-12-24 (fixed `pct_change` always being 0.0 for Zebu quotes, which silently broke every ORB-SIM "move >= X%" filter)
+
+---
+
+## 2026-12-24 — `pct_change` was always 0.0 for Zebu quotes, silently rejecting every stock from any "move >= X%" filter
+
+**Why:** After the previous two fixes (no-quote 15→0 confirmed working), the user's manual scans still returned 0 candidates. Logs showed `rejected: ... move 121` out of a 217-stock pool where `price 96` + `move 121` = 217 — literally every stock, zero survivors. Traced to a gap already documented in this file's own header comment: Zebu's `GetQuotes` response has no field `get_market_data()` ever mapped to `pct_change`/`prev_close` on `MarketSnapshot` — both silently default to `0.0` (see `providers/base.py`'s dataclass defaults). `_orb_capture_sync()`'s move filter (`abs(q.get("change_pct", 0)) < min_chg`) is therefore always true for any `min_chg > 0`, rejecting every Zebu-quoted stock regardless of real movement — the ORB-SIM sessions that looked like they worked (e.g. `strat_day_range_reversal`, `move>=0.0%`) only did because their threshold was literally 0, making the broken filter a no-op.
+
+**What changed:** `providers/zebu.py`'s `get_market_data()` now computes `prev_close`/`pct_change` from GetQuotes' `"c"` field: `pct_change = (ltp - prev_close) / prev_close * 100`.
+
+**Caveat — not fully confirmed:** `"c"` is unlabeled in every Noren/Shoonya API doc found (checked profitmax.profitmart.in, Shoonya's own GitHub README and shoonya.com/api-documentation/get-quotes — none label it, it just sits in the response example where a previous-close value would belong). This is the best available answer, not a confirmed one. Verify against a live scan: if `pct_change` values look sane (small, plausible %, not wildly off) across a batch, it's working; if everything still filters to 0 or produces absurd percentages, `"c"` isn't previous close and this needs a different field or a fallback (e.g. deriving prev_close from the daily candle fetch instead). Worst case if wrong: same `0.0` behavior as before, not a new failure mode (code only sets `pct_change` when `"c"` parses as non-zero).
 
 ---
 

@@ -6,7 +6,10 @@ Known gaps vs Angel One — see agent-artifacts/context/data-layer.md:
     that's WebSocket-only). buy_pct/sell_pct here sum the 5 depth levels
     GetQuotes does return (bq1..bq5 / sq1..sq5) — closer than top-of-book
     alone, but still capped at L5, not the full book. pct_change/prev_close
-    aren't available from GetQuotes at all and stay at 0.
+    are computed in get_market_data() from GetQuotes' unlabeled "c" field
+    (believed to be previous close — see that method's comment; this used
+    to just stay at 0.0 always, which silently broke every ORB-SIM "move
+    >= X%" filter whenever X>0 while Zebu was primary, fixed 2026-12-24).
   - One token per GetQuotes call (no batching).
   - Zebu's per-exchange symbol-master file layout (column order/delimiter) is
     not officially documented — the parser below is a best guess from
@@ -342,18 +345,31 @@ class ZebuProvider(MarketDataProvider):
                 bq = sum(int(float(d.get(f"bq{i}") or 0)) for i in range(1, 6))
                 sq = sum(int(float(d.get(f"sq{i}") or 0)) for i in range(1, 6))
                 total = bq + sq
+                # GetQuotes has no labeled "previous close"/"% change" field (see the
+                # header comment above) — pct_change defaulted to 0.0 forever, which
+                # silently broke every "move >= X%" filter in ORB-SIM whenever X>0
+                # (every Zebu-quoted stock always looked like 0% change). "c" is
+                # unlabeled in the one response example seen, but sits where Noren's
+                # previous-close value belongs — compute pct_change from it; if it's
+                # ever not actually previous close, worst case is the same 0.0 this
+                # already was, not a new failure mode.
+                ltp        = round(float(d["lp"]), 2)
+                prev_close = round(float(d.get("c") or 0), 2)
+                pct_change = round((ltp - prev_close) / prev_close * 100, 2) if prev_close else 0.0
                 return MarketSnapshot(
-                    token    = str(tok),
-                    ltp      = round(float(d["lp"]), 2),
-                    open     = round(float(d.get("o") or 0), 2),
-                    high     = round(float(d.get("h") or 0), 2),
-                    low      = round(float(d.get("l") or 0), 2),
-                    volume   = int(float(d.get("v") or 0)),
-                    buy_qty  = bq,
-                    sell_qty = sq,
-                    buy_pct  = round(bq / total * 100, 1) if total else 0.0,
-                    sell_pct = round(sq / total * 100, 1) if total else 0.0,
-                    vwap     = round(float(d.get("ap") or 0), 2),
+                    token      = str(tok),
+                    ltp        = ltp,
+                    open       = round(float(d.get("o") or 0), 2),
+                    high       = round(float(d.get("h") or 0), 2),
+                    low        = round(float(d.get("l") or 0), 2),
+                    prev_close = prev_close,
+                    pct_change = pct_change,
+                    volume     = int(float(d.get("v") or 0)),
+                    buy_qty    = bq,
+                    sell_qty   = sq,
+                    buy_pct    = round(bq / total * 100, 1) if total else 0.0,
+                    sell_pct   = round(sq / total * 100, 1) if total else 0.0,
+                    vwap       = round(float(d.get("ap") or 0), 2),
                 )
             except Exception as e:
                 log.warning(f"[Zebu] get_market_data {tok}: {e}")
