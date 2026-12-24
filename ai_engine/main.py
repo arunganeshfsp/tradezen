@@ -709,12 +709,14 @@ def zebu_oauth_login():
 
 @app.get("/zebu/oauth/callback")
 def zebu_oauth_callback(code: str = "", stat: str = ""):
-    from config.zebu_credentials import exchange_code_for_token, persist_token, mark_session_healthy
+    from config.zebu_credentials import exchange_code_for_token, persist_token, update_cached_token, mark_session_healthy
     if not code:
         return HTMLResponse("<h3>Zebu login failed — no authorization code received.</h3>", status_code=400)
     try:
         tok = exchange_code_for_token(code)
-        persist_token(tok["access_token"], tok["refresh_token"], tok.get("expires_in", 3600), tok.get("uid"))
+        expires_in = tok.get("expires_in", 3600)
+        persist_token(tok["access_token"], tok["refresh_token"], expires_in, tok.get("uid"))
+        update_cached_token(tok["access_token"], expires_in)
         mark_session_healthy()
         log.info("[Zebu] OAuth login successful — token persisted")
         return HTMLResponse("<h3>✅ Zebu connected. You can close this tab.</h3>")

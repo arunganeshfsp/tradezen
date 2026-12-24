@@ -1,7 +1,21 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/angel_one.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-24 (fixed `_get_smart()`/`_get_live_smart()` in `main.py` hammering Angel One's login endpoint with repeat attempts on every outage)
+**Last updated:** 2026-12-24 (fixed `/zebu/oauth/callback` not updating the in-memory token cache, which caused silent all-quotes-empty after a manual relogin)
+
+---
+
+## 2026-12-24 — manual Zebu relogin left the process serving the *previous* (likely dead) access_token, causing a total silent quote outage
+
+**Why:** User reported "Scan Now" on `stock_intraday_simulator.html` returning 0 candidates. Logs showed `rejected: no-quote 15` for a pool where the exact same universe had `no-quote 0` six minutes earlier (no restart in between, confirmed via a single `[registry] provider initialised` line). Traced it to `get_access_token()`'s in-memory `_cached_tok` cache: `_cached_tok["expires_at"]` is an absolute ~2-months-out timestamp (see the 2026-12-23 entry on Zebu's `expires_in` field), so once cached, `get_access_token()`'s fast path (`now < _cached_tok["expires_at"] - 60`) stays "valid" for months regardless of what happens to that token server-side. Between the two captures, the user did a manual relogin (`[Zebu] OAuth login successful — token persisted` at 04:20:37) — `/zebu/oauth/callback` called `persist_token()` (writes SQLite) but never touched `_cached_tok`, so the running process kept serving the *old* access_token (very likely invalidated server-side the moment the new login issued a new one — a common single-active-session broker behavior) to every subsequent Zebu call. A `stat != "Ok"` response from Zebu on a dead token is swallowed silently in `get_market_data()`/`get_ltp()` (no warning logged) — which is exactly why there was zero evidence of this in the logs beyond the rejection counts themselves.
+
+Ruled out first: the Angel One instrument master file dependency (`zebu.py`'s `_angel_symbol()` reads `data/instrument_master.json`) — confirmed via live check (`ls`/`stat`/loading it) that the file is stale (Nov 30) but structurally valid with 160,872 entries, and unchanged in mtime throughout this incident, so it wasn't a factor. Also confirmed `im.load()`'s repeated `asyncio.wait_for(..., timeout=10)` timeouts at startup are a known loose end (see caveat below) but not the cause here.
+
+**What changed:**
+- `ai_engine/config/zebu_credentials.py` — new `update_cached_token(access_token, expires_in)`, extracted from the cache-update logic already in `force_refresh_access_token()` (now calls this helper instead of duplicating it inline).
+- `ai_engine/main.py` (`/zebu/oauth/callback`) — now calls `update_cached_token(tok["access_token"], expires_in)` immediately after `persist_token()`, so a manual relogin takes effect in the running process instantly instead of only on the next restart or scheduled refresh.
+
+**Caveat (separate, unresolved, noted for later):** `im.load()`'s `asyncio.wait_for(..., timeout=10)` at startup only abandons the *await* — the underlying `requests.get(..., timeout=60)` in `instrument_master.py`'s `_download()` keeps running in its executor thread regardless (Python threads can't be cancelled), writing non-atomically (`open(DATA_FILE, "w"); json.dump(...)`) if it ever does complete. Not the cause of this incident (file never actually got rewritten), but still a latent risk if Angel One's static-file host ever responds in the 10–60s window — a background write could land while something else is mid-read. Not fixed yet; flagging for whoever next touches instrument master loading.
 
 ---
 

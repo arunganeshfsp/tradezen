@@ -144,6 +144,28 @@ def get_access_token() -> str | None:
             return None
 
 
+def update_cached_token(access_token: str, expires_in: str | int) -> None:
+    """Make a freshly issued access_token immediately usable in this process,
+    without waiting for the in-memory _cached_tok entry to look "expired".
+
+    Bug this fixes (see agent-artifacts/context/data-layer.md, 2026-12-24):
+    /zebu/oauth/callback used to call persist_token() (writes SQLite) but
+    never touched _cached_tok, the in-memory cache get_access_token() actually
+    reads on its fast path. Because expires_at is stored as an absolute
+    ~2-months-out timestamp, that cache looks "still valid" for months
+    regardless of what happens server-side — so after a manual relogin the
+    running process kept serving the *previous* access_token (very likely
+    invalidated server-side by the new login) to every Zebu call, silently,
+    since a stat != "Ok" response is swallowed with no warning in
+    get_market_data()/get_ltp(). Call this right after persist_token() on any
+    successful (re)login, same as force_refresh_access_token() already does
+    for itself."""
+    expires_in = int(expires_in)
+    with _token_lock:
+        _cached_tok["access_token"] = access_token
+        _cached_tok["expires_at"]   = float(expires_in if expires_in > 10_000_000 else time.time() + expires_in)
+
+
 def force_refresh_access_token() -> bool:
     """Refreshes unconditionally, ignoring the locally cached/persisted
     expires_at — Zebu's own "expires_in" field decodes to ~2 months out, far
@@ -161,9 +183,7 @@ def force_refresh_access_token() -> bool:
         refreshed  = refresh_access_token(tok["refresh_token"])
         expires_in = int(refreshed.get("expires_in", 3600))
         persist_token(refreshed["access_token"], tok["refresh_token"], expires_in, tok.get("uid"))
-        with _token_lock:
-            _cached_tok["access_token"] = refreshed["access_token"]
-            _cached_tok["expires_at"]   = float(expires_in if expires_in > 10_000_000 else time.time() + expires_in)
+        update_cached_token(refreshed["access_token"], expires_in)
         return True
     except Exception as e:
         logging.getLogger(__name__).warning(f"[Zebu] forced token refresh failed: {e}")
