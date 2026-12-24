@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 _TOKEN_TTL   = 8 * 3600      # re-auth every 8 h (tokens valid 24 h)
+_FAIL_BACKOFF = 120          # see _session() — don't retry login on every call during an outage
 _BATCH_SIZE  = 50
 _BATCH_SLEEP = 0.15          # seconds between batches
 _HTTP_TIMEOUT = 12           # seconds — applied to every Angel One HTTP call
@@ -54,25 +55,39 @@ class AngelOneProvider(MarketDataProvider):
     def __init__(self):
         self._smart   = None
         self._auth_ts = 0.0
+        self._fail_ts = 0.0
         self._lock    = threading.Lock()
 
     # ── Session management ───────────────────────────────────────────────────
 
     def _session(self, force: bool = False):
-        """Return a live SmartAPI session; re-auth when TTL expires."""
+        """Return a live SmartAPI session; re-auth when TTL expires.
+
+        Angel One is the fallback provider — every ORB-SIM candle-fetch cycle
+        (and anything else that falls through from Zebu) calls this, and used
+        to retry the real network login every single time while Angel One was
+        down, since a failed attempt left _smart as None with no record of the
+        failure (see agent-artifacts/context/data-layer.md, 2026-12-24 — same
+        bug fixed in main.py's _get_smart()/_get_live_smart()). _fail_ts makes
+        a failure stick for _FAIL_BACKOFF seconds instead."""
         now = time.time()
         if not force and self._smart and (now - self._auth_ts) < _TOKEN_TTL:
             return self._smart
+        if not force and not self._smart and (now - self._fail_ts) < _FAIL_BACKOFF:
+            return None
         with self._lock:
             now = time.time()
             if not force and self._smart and (now - self._auth_ts) < _TOKEN_TTL:
                 return self._smart
+            if not force and not self._smart and (now - self._fail_ts) < _FAIL_BACKOFF:
+                return None
             try:
                 self._smart   = get_smart_api()
                 self._auth_ts = now
                 log.info("[AngelOne] session refreshed")
                 return self._smart
             except Exception as e:
+                self._fail_ts = now
                 log.warning(f"[AngelOne] auth failed: {e}")
                 return None
 

@@ -1,6 +1,6 @@
 # Context: data-layer
 
-**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
+**Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/angel_one.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
 **Last updated:** 2026-12-24 (fixed `_get_smart()`/`_get_live_smart()` in `main.py` hammering Angel One's login endpoint with repeat attempts on every outage)
 
 ---
@@ -12,6 +12,8 @@
 **What changed:** added `_smart_fail_ts` / `_live_smart_fail_ts` + `_SMART_FAIL_BACKOFF = 120` (seconds). A failed login now sticks for 2 minutes — any non-forced caller in that window gets `None` immediately instead of dialing out again. `force=True` (the explicit startup call) still always tries once; it's the unforced lazy-retry call sites that now back off.
 
 **Caveats:** 120s is a judgment call, not from any Angel One documentation (none seen on login rate limits) — if outages are longer than that, callers will still retry once per 2-minute window, which is intentional (eventual recovery) but worth knowing if this needs tuning later.
+
+**Same day, same bug found in a second place:** `providers/angel_one.py`'s `AngelOneProvider._session()` has an identical instance-level version of the same gap — it's the session used when Angel One is the *fallback* `MarketDataProvider` (candles/quotes via `FallbackProvider`), separate from the `main.py` globals above. A live log showed `[AngelOne] auth failed` firing again during an ORB-SIM candle-fetch cycle that fell back from Zebu, confirming it hits the same unthrottled-retry pattern. Added the identical fix: `self._fail_ts` + module-level `_FAIL_BACKOFF = 120`, checked in `_session()` before attempting a real login. Both this and the `main.py` fix should be treated as one logical change — if `_FAIL_BACKOFF`/`_SMART_FAIL_BACKOFF` ever needs retuning, change both.
 
 ---
 
