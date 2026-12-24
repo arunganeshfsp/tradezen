@@ -1,7 +1,17 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-24 (extended the "Zebu needs relogin" banner from the admin-only broker-gate page to the actual daily-use trading pages)
+**Last updated:** 2026-12-24 (fixed `_get_smart()`/`_get_live_smart()` in `main.py` hammering Angel One's login endpoint with repeat attempts on every outage)
+
+---
+
+## 2026-12-24 — `_get_smart()`/`_get_live_smart()` (`ai_engine/main.py`) were re-attempting Angel One login on every call during an outage, not just once
+
+**Why:** During a 2026-12-24 morning restart, Angel One's login endpoint timed out (`ConnectTimeoutError`). The user noticed 3 separate `loginByPassword` attempts within about a minute of each other in the logs, even though Zebu is primary and Angel One should only be touched as a fallback. Root cause: `_get_smart()` only recorded a *successful* login in `_smart_auth_ts` — a failed attempt left `smart` as `None` and `_smart_auth_ts` untouched, so every independent call site that needs a session during startup (the explicit `force=True` startup call, the instrument-master refresh, the Futures OI baseline fetch, the Zebu→Angel One signal-engine fallback) saw `smart` falsy and triggered its own fresh network login instead of reusing "it just failed a few seconds ago." Angel One's API is already policy-sensitive about single-account usage (see the data-provider-migration plan), so repeat login hammering during any outage is a real risk (possible rate-limiting/lockout), not just wasted startup time.
+
+**What changed:** added `_smart_fail_ts` / `_live_smart_fail_ts` + `_SMART_FAIL_BACKOFF = 120` (seconds). A failed login now sticks for 2 minutes — any non-forced caller in that window gets `None` immediately instead of dialing out again. `force=True` (the explicit startup call) still always tries once; it's the unforced lazy-retry call sites that now back off.
+
+**Caveats:** 120s is a judgment call, not from any Angel One documentation (none seen on login rate limits) — if outages are longer than that, callers will still retry once per 2-minute window, which is intentional (eventual recovery) but worth knowing if this needs tuning later.
 
 ---
 

@@ -1371,47 +1371,73 @@ def _resolve_token_and_exchange(symbol_token: str, exchange: str, smart):
 
 _smart_lock    = threading.Lock()
 _smart_auth_ts = 0.0
+_smart_fail_ts = 0.0
 _SMART_TTL     = 8 * 3600       # re-auth every 8 hours (token valid 24 h but refresh proactively)
+_SMART_FAIL_BACKOFF = 120       # see _get_smart() — don't hammer Angel One's login on repeat failures
 _SMART_AUTH_ERR_CODES = {"AB1007", "AB1010", "AG8001", "AB8050", "AB1011", "AB8051"}
 
 _live_smart          = None     # dedicated live-order session (LIVE_* credentials)
 _live_smart_auth_ts  = 0.0
+_live_smart_fail_ts  = 0.0
 _live_smart_lock     = threading.Lock()
 
 
 def _get_smart(force: bool = False):
-    """Return the shared SmartAPI session; re-auth on first call and every 8 hours."""
+    """Return the shared SmartAPI session; re-auth on first call and every 8 hours.
+
+    A *failed* login used to not be remembered at all — only a success set
+    _smart_auth_ts, so while Angel One was unreachable every independent call
+    site that needs a session (instrument master refresh, Futures OI baseline,
+    the Zebu→Angel One fallback, ...) triggered its own fresh loginByPassword
+    call instead of reusing the "it just failed" result. On 2026-12-24 that put
+    3 separate login attempts against Angel One within about a minute of one
+    connectivity blip — Angel One's API is already policy-sensitive about
+    single-account usage (see agent-artifacts/context/project_data_provider_migration
+    context), so hammering its login endpoint on every outage is a real risk,
+    not just wasted time. _smart_fail_ts now makes a failure stick for
+    _SMART_FAIL_BACKOFF seconds so repeat callers get None immediately instead
+    of each dialing out again."""
     import time as _t
-    global smart, _smart_auth_ts
+    global smart, _smart_auth_ts, _smart_fail_ts
     now = _t.time()
     if not force and smart and (now - _smart_auth_ts) < _SMART_TTL:
         return smart
+    if not force and not smart and (now - _smart_fail_ts) < _SMART_FAIL_BACKOFF:
+        return None
     with _smart_lock:
         now = _t.time()
         if not force and smart and (now - _smart_auth_ts) < _SMART_TTL:
             return smart
+        if not force and not smart and (now - _smart_fail_ts) < _SMART_FAIL_BACKOFF:
+            return None
         try:
             smart = get_smart_api()
             _smart_auth_ts = now
             log.info("[SmartAPI] session refreshed")
             return smart
         except Exception as e:
+            _smart_fail_ts = now
             log.warning(f"[SmartAPI] re-auth failed: {e}")
             return None
 
 
 def _get_live_smart(force: bool = False):
     """Return the LIVE_ credentials session for order placement.
-    Falls back to None if LIVE_* env vars are not configured — caller uses _get_smart() instead."""
+    Falls back to None if LIVE_* env vars are not configured — caller uses _get_smart() instead.
+    Same failure-backoff as _get_smart() — see its docstring."""
     import time as _t
-    global _live_smart, _live_smart_auth_ts
+    global _live_smart, _live_smart_auth_ts, _live_smart_fail_ts
     now = _t.time()
     if not force and _live_smart and (now - _live_smart_auth_ts) < _SMART_TTL:
         return _live_smart
+    if not force and not _live_smart and (now - _live_smart_fail_ts) < _SMART_FAIL_BACKOFF:
+        return None
     with _live_smart_lock:
         now = _t.time()
         if not force and _live_smart and (now - _live_smart_auth_ts) < _SMART_TTL:
             return _live_smart
+        if not force and not _live_smart and (now - _live_smart_fail_ts) < _SMART_FAIL_BACKOFF:
+            return None
         try:
             from config.credentials import get_live_smart_api
             _live_smart = get_live_smart_api()
@@ -1425,6 +1451,7 @@ def _get_live_smart(force: bool = False):
         except Exception as e:
             log.warning(f"[LiveSmartAPI] re-auth failed: {e}")
             _live_smart = None
+            _live_smart_fail_ts = now
             return None
 
 
