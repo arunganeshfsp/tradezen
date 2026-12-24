@@ -263,6 +263,9 @@ footer{display:none}
 .notif-text{font-family:'JetBrains Mono',monospace;font-size:12px;color:#c4bfff}
 .notif-btn-enable{font-family:'JetBrains Mono',monospace;font-size:11px;padding:5px 14px;border-radius:6px;background:rgba(124,106,247,0.3);border:1px solid rgba(124,106,247,0.5);color:#c4bfff;cursor:pointer}
 .notif-btn-dismiss{font-family:'JetBrains Mono',monospace;font-size:11px;padding:5px 10px;border-radius:6px;background:transparent;border:1px solid var(--border);color:var(--dim);cursor:pointer}
+.zebu-relog-banner{display:none;background:var(--red-bg);border-bottom:1px solid rgba(231,76,60,0.4);padding:10px 20px;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap}
+.zebu-relog-text{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--red)}
+.zebu-relog-btn{font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:700;padding:5px 14px;border-radius:6px;background:rgba(231,76,60,0.15);border:1px solid rgba(231,76,60,0.5);color:var(--red);text-decoration:none;white-space:nowrap}
 footer{background:var(--bg2);border-top:1px solid var(--border);padding:18px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
 .fbrand{display:flex;align-items:center;gap:8px}
 .flogo{width:26px;height:26px;border-radius:5px;}
@@ -535,6 +538,12 @@ body.is-fullscreen .fs-close-btn{display:flex}
     <button onclick="_requestNotifPermission()" class="notif-btn-enable">Enable</button>
     <button onclick="_dismissNotifBanner()" class="notif-btn-dismiss">✕</button>
   </div>
+</div>
+
+<!-- ZEBU SESSION BANNER -->
+<div id="zebuRelogBanner" class="zebu-relog-banner">
+  <span class="zebu-relog-text">⚠ Zebu session expired — live data may be stale until you relogin.</span>
+  <a href="/api/zebu/oauth/login" target="_blank" class="zebu-relog-btn">Relogin →</a>
 </div>
 
 <nav class="halo-navbar">
@@ -4056,6 +4065,15 @@ function _initNotifBanner() {
   }
 }
 
+async function _checkZebuSession() {
+  try {
+    const r = await fetch('/api/broker-gate');
+    const d = await r.json();
+    const banner = document.getElementById('zebuRelogBanner');
+    if (banner) banner.style.display = (d.zebu && d.zebu.needs_relogin) ? 'flex' : 'none';
+  } catch (e) {}
+}
+
 function _setAlerts(on) {
   _alertsOn = on;
   const chip  = document.getElementById('chip-alerts');
@@ -4510,6 +4528,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   setInterval(tickClock, 1000);
   tickClock();
   _initNotifBanner();
+  _checkZebuSession();
+  setInterval(_checkZebuSession, 60000);
   _renderLog();
   await fetchFlowData();
   setInterval(fetchFlowData, 30000);        // trade-flow: every 30s

@@ -1,7 +1,7 @@
 # Context: data-layer
 
 **Files:** `ai_engine/data/websocket_client.py`, `ai_engine/data/zebu_websocket_client.py`, `ai_engine/data/tick_buffer.py`, `ai_engine/data/candle_fetcher.py`, `ai_engine/data/instrument_master.py`, `ai_engine/storage/sqlite_store.py`, `ai_engine/storage/parquet_store.py`, `ai_engine/config/credentials.py`, `ai_engine/config/zebu_credentials.py`, `ai_engine/providers/zebu.py`, `ai_engine/providers/fallback.py`, `ai_engine/providers/registry.py`  
-**Last updated:** 2026-12-23 (fixed the `GetOptionChain` "Invalid Trading Symbol" bug — `tsym` needs a real NFO contract symbol, not the bare "NIFTY" underlying name)
+**Last updated:** 2026-12-24 (extended the "Zebu needs relogin" banner from the admin-only broker-gate page to the actual daily-use trading pages)
 
 ---
 
@@ -32,6 +32,15 @@ Given the refresh endpoint's live 404 (above) and real doubt about whether Zebu'
 - This only catches the two *proactive* scheduled refresh attempts, not a live call failing mid-day between them (same limitation as the auto-refresh feature itself — no reactive retry wired into `zebu.py`'s per-request calls).
 - This is a visibility fix, not a functional one — it doesn't reduce how often a manual login is actually needed, it just makes the need obvious on a page the user already visits, instead of silently producing empty candidates for hours. The underlying question (does Zebu's OAuth even support refresh, and if so what's the real endpoint) is still open — see the entry above.
 
+**2026-12-24 — same banner extended to the actual daily-use pages, not just the admin broker-gate:** the user confirmed the session died again overnight (`[Zebu] token refresh failed at startup`) and reported seeing no alert — because the banner above only exists on `/mgmt/broker-gate.html`, an admin tool the user doesn't open day-to-day. Verified the backend itself was correct first (`curl /broker-gate` → `needs_relogin: true`), then asked where the user actually looks each morning and extended the same mechanism there instead of guessing.
+
+**What changed:** added an identical `#zebuRelogBanner` (red, "⚠ Zebu session expired — live data may be stale until you relogin." + a "Relogin →" link to `/api/zebu/oauth/login`) to the three pages the user actually works from:
+- `public/stock_intraday_matrix.html` — checked in `boot()`, polled every 60s.
+- `public/stock_intraday_simulator.html` — checked at the bottom "Boot" block alongside `loadState()`/`startPolling()`, polled every 60s.
+- `public/trade_flow.html` — reuses the existing `.notif-banner` show/hide pattern (plain `style.display = 'flex'|'none'`, no dismiss-and-remember since this isn't optional like the notification prompt); checked inside the existing `DOMContentLoaded` boot sequence, polled every 60s.
+
+Each page's check is a standalone `_checkZebuSession()` that `fetch('/api/broker-gate')`s and toggles the banner off `d.zebu.needs_relogin` — no shared JS file, since `theme.js` runs on all ~25 public/marketing pages and a broker-session alert doesn't belong on those. If more pages need this later, consider centralizing then rather than copy-pasting a fourth time.
+
 ---
 
 ## 2026-12-23 — `GetOptionChain` "NIFTY is Invalid Trading Symbol" bug fixed: `tsym` needs a real NFO contract, not the bare underlying name
@@ -42,9 +51,10 @@ Given the refresh endpoint's live 404 (above) and real doubt about whether Zebu'
 - `ai_engine/providers/zebu.py` — new `nifty_near_future_tsym()`, parallel to the existing `nifty_index_token()`. Calls `search_scrip("NFO", "NIFTY")`, filters to rows where `instname == "FUTIDX"` and `symname == "NIFTY"` (the same search also returns NIFTYFPI/NIFTYNXT50 futures, which must be excluded), picks the nearest expiry by parsing `exd` (`"DD-MON-YYYY"`), and returns that row's `tsym` (e.g. `"NIFTY29DEC26F"`). Cached per instance like `nifty_index_token()`.
 - `ai_engine/main.py` (`_start_zebu_signal_engine()`) — now calls `zebu.nifty_near_future_tsym()` and passes that as the `tsym` to `get_option_chain()` instead of the literal `"NIFTY"`; raises (non-fatal, falls back to Angel One) if that resolution fails too.
 
-**Caveats / still unverified:**
-- Not yet live-tested — needs a restart during/near market hours to confirm GetOptionChain actually returns a full CE/PE chain when seeded with the future's tsym (the Noren docs say it should, but the doc's own example pairs mismatched `tsym`/`exch` values, so treat this as "best available documentation," not confirmed first-hand).
-- The diagnostic fallback inside `get_option_chain()` (logs `SearchScrip` candidates on failure) was left in place — harmless, and useful if this guess also turns out incomplete.
+**Confirmed live** (10:38:25 IST, same-day restart): `[Zebu] NIFTY near-future tsym resolved: NIFTY29DEC26F` → `🎯 ATM Tokens (Zebu) → CE: 64037 PE: 64038` → Zebu-WS authenticated and subscribed to the resolved CE/PE + spot tokens. The Zebu signal engine now starts successfully end-to-end instead of falling back to Angel One.
+
+**Caveats:**
+- The diagnostic fallback inside `get_option_chain()` (logs `SearchScrip` candidates on failure) was left in place — harmless, kept as a safety net for any future contract-symbol surprises (e.g. BANKNIFTY, other underlyings if ever added).
 
 ---
 

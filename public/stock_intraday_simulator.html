@@ -427,9 +427,20 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
 .tut-skip{margin-left:auto;font-size:11px;color:var(--muted);cursor:pointer;
   font-family:'JetBrains Mono',monospace;text-decoration:underline;text-underline-offset:3px}
 .tut-skip:hover{color:var(--text)}
+.zebu-relog-banner{display:none;background:var(--red-bg);border-bottom:1px solid rgba(231,76,60,0.4);
+  padding:10px 20px;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap}
+.zebu-relog-text{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--red)}
+.zebu-relog-btn{font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:700;padding:5px 14px;
+  border-radius:6px;background:rgba(231,76,60,0.15);border:1px solid rgba(231,76,60,0.5);color:var(--red);
+  text-decoration:none;white-space:nowrap}
 </style>
 </head>
 <body>
+
+<div id="zebuRelogBanner" class="zebu-relog-banner">
+  <span class="zebu-relog-text">⚠ Zebu session expired — live data may be stale until you relogin.</span>
+  <a href="/api/zebu/oauth/login" target="_blank" class="zebu-relog-btn">Relogin →</a>
+</div>
 
 <!-- NAV -->
 <nav class="halo-navbar">
@@ -1911,9 +1922,20 @@ function _tutPositionAt(el, pos, spot, card) {
 })();
 
 // ── Boot ──────────────────────────────────────────────────────────────────
+async function _checkZebuSession() {
+  try {
+    const r = await fetch('/api/broker-gate');
+    const d = await r.json();
+    const banner = document.getElementById('zebuRelogBanner');
+    if (banner) banner.style.display = (d.zebu && d.zebu.needs_relogin) ? 'flex' : 'none';
+  } catch (e) {}
+}
+
 loadSettings();
 loadState();
 startPolling();
+_checkZebuSession();
+setInterval(_checkZebuSession, 60000);
 if (!localStorage.getItem('tz_orb_tut_done')) setTimeout(startTutorial, 900);
 </script>
 </body>

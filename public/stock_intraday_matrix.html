@@ -131,9 +131,19 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
 .sq-btn:disabled{opacity:0.4;cursor:default}
 .hint{font-size:11px;color:var(--muted);margin-top:2px}
 .loading{text-align:center;color:var(--muted);padding:30px;font-family:'JetBrains Mono',monospace;font-size:12px}
+.zebu-relog-banner{display:none;background:var(--red-bg);border-bottom:1px solid rgba(231,76,60,0.4);
+  padding:10px 20px;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap}
+.zebu-relog-text{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--red)}
+.zebu-relog-btn{font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:700;padding:5px 14px;
+  border-radius:6px;background:rgba(231,76,60,0.15);border:1px solid rgba(231,76,60,0.5);color:var(--red);
+  text-decoration:none;white-space:nowrap}
 </style>
 </head>
 <body>
+<div id="zebuRelogBanner" class="zebu-relog-banner">
+  <span class="zebu-relog-text">⚠ Zebu session expired — live data may be stale until you relogin.</span>
+  <a href="/api/zebu/oauth/login" target="_blank" class="zebu-relog-btn">Relogin →</a>
+</div>
 <a href="/stock_intraday_simulator.html" class="hero-link">← Simulator</a>
 <div class="hero">
   <div class="htag">Multi-Timeframe · Simulation</div>
@@ -269,10 +279,21 @@ const _pnlCls = n => n>0?'pos':n<0?'neg':'flat';
 const _pnlStr = n => (Number(n)>=0?'+₹':'−₹') + _f2(Math.abs(Number(n)||0));
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
+async function _checkZebuSession(){
+  try{
+    const r = await fetch('/api/broker-gate');
+    const d = await r.json();
+    const banner = document.getElementById('zebuRelogBanner');
+    if (banner) banner.style.display = (d.zebu && d.zebu.needs_relogin) ? 'flex' : 'none';
+  }catch(e){}
+}
+
 async function boot(){
   await loadMatrix(true);
   document.getElementById('bootLoading').style.display = 'none';
   _mxPoll = setInterval(()=>loadMatrix(false), 15000);
+  _checkZebuSession();
+  setInterval(_checkZebuSession, 60000);
   document.addEventListener('visibilitychange', ()=>{
     if (document.hidden){ clearInterval(_cellPoll); clearInterval(_mxPoll); }
     else { _mxPoll = setInterval(()=>loadMatrix(false), 15000); if(_active) startCellPoll(); }
